@@ -1,22 +1,22 @@
-from types import SimpleNamespace
-
 import numpy as np
 import pytest
 from sklearn.preprocessing import StandardScaler
 
-from spectral_neuron import ProximalBundleFitter, SpectralModel
-import spectral_neuron.fitting as fitting
+from spectral_neuron import SpectralGaussNewtonFitter, SpectralModel, fitting
 from spectral_neuron._loss import loss_and_gradient
+from spectral_neuron._solver import _products, _quadratic
+from spectral_neuron._solver import minimize as solve
+from spectral_neuron.model import _symmetric_matrices
 
 pytestmark = pytest.mark.filterwarnings("ignore::sklearn.exceptions.ConvergenceWarning")
 
 
 @pytest.mark.parametrize("loss", ["squared_error", "absolute_error", "log_loss"])
-def test_bundle_improves_nonlinear_fit_and_reports_loss_in_original_units(loss):
+def test_solver_improves_nonlinear_fit_and_reports_loss_in_original_units(loss):
     t = np.linspace(-1, 1, 61)
     X = np.column_stack((12 + 7*t, -4 + 3*np.cos(3*t)))
     y = (np.sin(7*t) > 0).astype(float) if loss == "log_loss" else 100 + 20*np.sin(3*t)
-    fitter = ProximalBundleFitter(dim=5, loss=loss, n_init=4, max_iter=100, random_state=7)
+    fitter = SpectralGaussNewtonFitter(dim=5, loss=loss, n_init=4, max_iter=100, random_state=7)
     model = fitter.fit(X, y)
     exact, _ = loss_and_gradient(model(X), y, loss)
     assert exact < fitter.initial_loss_ * .9
@@ -29,7 +29,7 @@ def test_bundle_improves_nonlinear_fit_and_reports_loss_in_original_units(loss):
 def test_rank_deficient_design_with_more_features_than_rows_and_constant_column():
     t = np.array([-1.2, -.4, .3, 1.1])
     X = np.column_stack((20 + 3*t, 7*t, np.full(4, 5), t + 1, 2*t, 1 - t))
-    fitter = ProximalBundleFitter(dim=1, n_init=2, random_state=7)
+    fitter = SpectralGaussNewtonFitter(dim=1, n_init=2, random_state=7)
     model = fitter.fit(X, 200 + 12*t)
     np.testing.assert_allclose(model(X), 200 + 12*t, atol=1e-8)
     np.testing.assert_allclose(model.coefficients[3], 0, atol=1e-10)
@@ -38,11 +38,11 @@ def test_rank_deficient_design_with_more_features_than_rows_and_constant_column(
 
 def test_local_rng_is_reproducible_without_changing_global_numpy_state():
     X = np.linspace(-1, 1, 31)[:, None]
-    options = dict(dim=3, n_init=3, max_iter=12, random_state=8)
+    options = {"dim": 3, "n_init": 3, "max_iter": 12, "random_state": 8}
     state = np.random.get_state()
-    first = ProximalBundleFitter(**options).fit(X, np.sin(3*X[:, 0]))
+    first = SpectralGaussNewtonFitter(**options).fit(X, np.sin(3*X[:, 0]))
     np.testing.assert_equal(state, np.random.get_state())
-    second = ProximalBundleFitter(**options).fit(X, np.sin(3*X[:, 0]))
+    second = SpectralGaussNewtonFitter(**options).fit(X, np.sin(3*X[:, 0]))
     np.testing.assert_array_equal(first.coefficients, second.coefficients)
 
 
@@ -72,26 +72,30 @@ def test_spectral_gradient_and_inverse_coordinate_maps(monkeypatch, eig_idx, los
     y = np.arange(len(X)) % 2 if loss == "log_loss" else np.linspace(120, 300, len(X))
     C = rng.normal(scale=.2, size=(3, 6))
     C[0, [0, 2, 5]] += [-2, 0, 3]
-    def initialize(Xs, ys, *args, **kwargs):
-        value = loss_and_gradient(SpectralModel(C, 3, eig_idx)(Xs), ys, loss)[0]
-        baseline = np.zeros_like(C)
-        baseline[0, [0, 2, 5]] = 1000
-        return C.copy(), [value], baseline
-    def minimize(fun, penalty, x0, max_iter, tol, callback):
-        value, gradient = fun(x0)
-        direction = rng.normal(size=x0.size)
+
+    def controlled(design, target, k, loss, penalty, x0, max_iter, tol):
+        if penalty.dim == 1:
+            result = solve(design, target, k, loss, penalty, x0, 0, tol)
+            result.fun = 1e10
+            return result
+
+        def fun(t):
+            return solve(design, target, k, loss, penalty, t.ravel(), 0, tol)
+
+        values, vectors = np.linalg.eigh(_symmetric_matrices(design @ C, 3))
+        _, derivative = loss_and_gradient(values[:, k], target, loss)
+        gradient, _ = _quadratic(
+            design, k, values, vectors, derivative, np.ones(len(X)), _products(design)
+        )
+        direction = rng.normal(size=C.shape)
         direction /= np.linalg.norm(direction)
         h = 1e-6
-        numerical = (fun(x0+h*direction)[0] - fun(x0-h*direction)[0]) / (2*h)
-        np.testing.assert_allclose(gradient @ direction, numerical, rtol=1e-5, atol=1e-7)
-        fun(x0)
-        callback(x0, value, value + penalty(x0))
-        return SimpleNamespace(x=x0, fun=value + penalty(x0), loss=value, jac=gradient,
-                               nit=1, nfev=4, success=True, model_gap=0,
-                               model_decrease_bound=0, message="controlled coordinate test")
-    monkeypatch.setattr(fitting, "initialize", initialize)
-    monkeypatch.setattr(fitting, "minimize", minimize)
-    model = ProximalBundleFitter(dim=3, eig_idx=eig_idx, loss=loss, n_init=1).fit(X, y)
+        numerical = (fun(C + h * direction).fun - fun(C - h * direction).fun) / (2 * h)
+        np.testing.assert_allclose(gradient @ direction.ravel(), numerical, rtol=1e-5, atol=1e-7)
+        return fun(C)
+
+    monkeypatch.setattr(fitting, "minimize", controlled)
+    model = SpectralGaussNewtonFitter(dim=3, eig_idx=eig_idx, loss=loss, n_init=1).fit(X, y)
     expected = SpectralModel(C, 3, eig_idx)(StandardScaler().fit_transform(X))
     if loss != "log_loss":
         expected = y.mean() + y.std()*expected
@@ -111,7 +115,7 @@ def test_regularized_scalar_fit_has_correct_scaling_and_exact_zero_feature(loss)
         alpha = .4
         slope = 1 - alpha/2 if loss == "squared_error" else 1
         expected = 100 + 20*slope*z[:, 0]
-    fitter = ProximalBundleFitter(dim=1, loss=loss, alpha=alpha, random_state=7)
+    fitter = SpectralGaussNewtonFitter(dim=1, loss=loss, alpha=alpha, random_state=7)
     model = fitter.fit(X, y)
     np.testing.assert_allclose(model(X), expected, atol=2e-6)
     np.testing.assert_array_equal(model.coefficients[2], 0)
@@ -120,7 +124,7 @@ def test_regularized_scalar_fit_has_correct_scaling_and_exact_zero_feature(loss)
 
 def test_zero_iteration_budget_returns_the_best_initial_candidate_or_affine_guard():
     X = np.linspace(-1, 1, 31)[:, None]
-    fitter = ProximalBundleFitter(n_init=3, max_iter=0, random_state=7)
+    fitter = SpectralGaussNewtonFitter(n_init=3, max_iter=0, random_state=7)
     model = fitter.fit(X, np.sin(3*X[:, 0]))
     assert fitter.n_iter_ == fitter.n_accepted_ == 0
     assert fitter.loss_curve_ == fitter.objective_curve_ == []
@@ -132,7 +136,34 @@ def test_zero_iteration_budget_returns_the_best_initial_candidate_or_affine_guar
 
 def test_constant_target_survives_scaling_and_affine_guard():
     X = np.ones((5, 2))*[4, -20]
-    fitter = ProximalBundleFitter(n_init=2, max_iter=3, random_state=7)
+    fitter = SpectralGaussNewtonFitter(n_init=2, max_iter=3, random_state=7)
     model = fitter.fit(X, np.full(len(X), 12.))
     np.testing.assert_allclose(model(X), 12)
     assert fitter.loss_ == 0
+
+
+@pytest.mark.parametrize("budget, expected", [(0, [0, 0, 0]), (2, [1, 1, 0]), (8, [3, 3, 2])])
+def test_trial_budget_and_best_run_diagnostics(monkeypatch, budget, expected):
+    calls = []
+
+    def record(design, target, k, loss, penalty, x0, max_iter, tol):
+        result = solve(design, target, k, loss, penalty, x0, max_iter, tol)
+        calls.append((max_iter, result))
+        return result
+
+    monkeypatch.setattr(fitting, "minimize", record)
+    X = np.linspace(-1, 1, 41)[:, None]
+    fitter = SpectralGaussNewtonFitter(dim=3, n_init=3, max_iter=budget, random_state=7)
+    fitter.fit(X, np.sin(3 * X[:, 0]))
+
+    assert [limit for limit, _ in calls] == [100, *expected]
+    baseline, *runs = [result for _, result in calls]
+    best = min(runs, key=lambda run: run.fun)
+    assert fitter.affine_iterations_ == baseline.nit
+    assert fitter.n_iter_ == sum(run.nit for run in runs) <= budget
+    assert fitter.n_evaluations_ == fitter.n_iter_ + len(runs)
+    assert fitter.initialization_objectives_ == [run.history[0][2] for run in runs]
+    assert fitter.initial_objective_ == best.history[0][2]
+    assert fitter.objective_curve_ == [value for _, _, value in best.history[1:]]
+    assert fitter.objective_ == min(baseline.fun, best.fun)
+    assert fitter.used_affine_ == (baseline.fun <= best.fun)
