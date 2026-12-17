@@ -1,67 +1,40 @@
-"""Convex initialization and full-batch proximal bundle fitting."""
+"""Fitting a spectral neuron with one shared solver."""
 
+import warnings
 from dataclasses import dataclass
 from numbers import Integral, Real
-import warnings
 
 import numpy as np
 from sklearn.exceptions import ConvergenceWarning
 from sklearn.preprocessing import StandardScaler
 from sklearn.utils.validation import assert_all_finite, check_scalar, check_X_y
 
-from ._bundle import minimize
-from ._initialization import initialize
-from ._loss import LOSSES, loss_and_gradient
+from ._loss import LOSSES
 from ._penalty import SpectralPenalty
-from .model import SpectralModel, _resolve_eig_idx, _symmetric_matrices
+from ._solver import minimize
+from .model import SpectralModel, _resolve_eig_idx
 
 
 @dataclass
-class ProximalBundleFitter:
-    """Fit exact convex losses with an operator-norm feature penalty.
+class SpectralGaussNewtonFitter:
+    """Fit a spectral neuron with spectral Gauss–Newton and rank-one relaxation.
 
-    Standardize inputs and regression targets, convexly calibrate ``n_init``
-    random nonlinear candidates, then refine their best penalized objective.
-    The bundle retains 20 loss observations and two BFGS curvature pairs.
-    Joint dual projection can remove entire feature matrices or groups exactly.
+    The affine baseline uses dimension one. Nonlinear starts split max_iter
+    as evenly as possible. Curves refer to the best nonlinear start. Total
+    trials and evaluations sum over all nonlinear starts. Affine iterations
+    are reported separately. See SpectralNeuron for parameter definitions.
 
-    ``alpha`` multiplies the sum of feature matrix operator norms in these
-    standardized coordinates; the bias is unpenalized. ``onehot_groups``
-    replaces individual penalties by each group's maximum pairwise spectral
-    distance. Groups use disjoint 1-based feature indices, with at least two
-    entries. The first listed matrix is fixed to zero, even when alpha is zero.
-    Grouped inputs are centered without rescaling; their values are not checked
-    for one-hot encoding. ``max_iter`` counts
-    trial steps, including rejected trials. Zero returns the better of the
-    nonlinear initialization and the affine baseline. ``tol`` bounds relative
-    bundle-model decrease; it is not a nonsmooth stationarity certificate.
-
-    ``initialization_objectives_``, ``initial_objective_``, ``objective_curve_``
-    and ``objective_`` use the standardized penalized objective. ``initial_loss_``,
-    ``loss_curve_`` and ``loss_`` are data losses in original target units.
-    Curves contain accepted nonlinear steps only. Initial values describe the
-    nonlinear refinement start; ``used_affine_`` identifies a better final
-    affine baseline, which may also win when ``max_iter=0``.
-
-    ``n_iter_`` counts trials, ``n_accepted_`` accepted steps, and
-    ``n_evaluations_`` optimizer loss/gradient calls, excluding initialization
-    and diagnostics. ``model_decrease_`` and ``duality_gap_`` describe the last
-    convex subproblem, or are None with no iterations. ``converged_`` means
-    the model-decrease tolerance was met; ``message_`` records termination.
-    Other termination with a positive budget raises ConvergenceWarning.
-
-    All fitting uses training data only. ``fit`` returns an inference-only
-    SpectralModel in original units. Direct logistic fitting requires both
-    classes encoded as 0 and 1; the model returns logits. At eigenvalue ties
-    use the eigenvector returned by eigh; at absolute-loss zeros use sign(0)=0.
+    Direct log-loss fits require labels 0 and 1 and return a model that
+    predicts logits. Losses use original units and objectives include the
+    regularizer in standardized coordinates.
     """
 
     dim: int = 5
     eig_idx: int | None = None
     loss: str = "squared_error"
     alpha: float = 0.0
-    n_init: int = 50
-    max_iter: int = 300
+    n_init: int = 3
+    max_iter: int = 150
     tol: float = 1e-6
     random_state: int | None = None
     onehot_groups: list[list[int]] | None = None
@@ -82,7 +55,8 @@ class ProximalBundleFitter:
         if self.loss == "log_loss" and not np.array_equal(np.unique(y), [0, 1]):
             raise ValueError("log_loss requires both binary targets 0 and 1")
 
-        penalty = SpectralPenalty(X.shape[1], self.dim, self.alpha, self.onehot_groups)
+        n_features = X.shape[1]
+        penalty = SpectralPenalty(n_features, self.dim, self.alpha, self.onehot_groups)
         scaler = StandardScaler().fit(X)
         if penalty.groups:
             scaler.scale_[penalty.free[np.concatenate(penalty.groups)] - 1] = 1.0
@@ -92,58 +66,59 @@ class ProximalBundleFitter:
             target_mean, target_scale = float(y.mean()), float(y.std()) or 1.0
         y = (y - target_mean) / target_scale
         loss_scale = target_scale**2 if self.loss == "squared_error" else target_scale
-        coefficients, objectives, affine = initialize(
-            X, y, self.dim, eig_idx, self.loss, self.n_init,
-            np.random.default_rng(self.random_state), self.alpha, penalty=penalty,
-        )
-        self.initialization_objectives_ = objectives
         design = np.column_stack((np.ones(len(X)), X))
-        shape = coefficients.shape
-        i, j = np.tril_indices(self.dim)
-        factors = np.where(i == j, 1.0, np.sqrt(2.0))
 
-        def objective(flat):
-            matrices = _symmetric_matrices(design @ flat.reshape(shape), self.dim)
-            values, vectors = np.linalg.eigh(matrices)
-            value, derivative = loss_and_gradient(values[:, eig_idx], y, self.loss)
-            v = vectors[:, :, eig_idx]
-            sensitivity = v[:, i] * v[:, j] * factors
-            gradient = design.T @ (derivative[:, None] * sensitivity)
-            return value, gradient.ravel()
+        # Every scalar affine fit embeds as an identity shift in the full model.
+        scalar = SpectralPenalty(n_features, 1, self.alpha, self.onehot_groups)
+        linear = np.zeros(design.shape[1])
+        affine_budget = 100 + (self.max_iter if self.dim == 1 else 0)
+        scalar_tol = 1e-15 if self.dim == 1 else self.tol
+        baseline = minimize(design, y, 0, self.loss, scalar, linear, affine_budget, scalar_tol)
+        self.affine_iterations_ = baseline.nit
+        diagonal = np.equal(*np.tril_indices(self.dim))
+        affine = baseline.x[:, None] * diagonal
 
-        self.loss_curve_, self.objective_curve_ = [], []
-
-        def record(_, loss, value):
-            self.loss_curve_.append(loss * loss_scale)
-            self.objective_curve_.append(value)
-
-        initial_loss = objective(coefficients.ravel())[0]
-        self.initial_loss_ = initial_loss * loss_scale
-        self.initial_objective_ = initial_loss + penalty(coefficients.ravel())
-        result = minimize(
-            objective, penalty, coefficients.ravel(),
-            self.max_iter, self.tol, record,
+        runs = []
+        rng = np.random.default_rng(self.random_state)
+        budget, extra = divmod(self.max_iter, self.n_init)
+        if self.dim > 1:
+            args = (design, y, eig_idx, self.loss, penalty)
+            for i in range(self.n_init):
+                noise = rng.standard_normal(affine.shape) / np.sqrt(X.shape[1] * self.dim)
+                start = (affine + noise).ravel()
+                run = minimize(*args, start, budget + (i < extra), self.tol)
+                runs.append(run)
+        best = min(runs, key=lambda r: r.fun, default=baseline)
+        self.used_affine_ = bool(baseline.fun <= best.fun)
+        final = baseline if self.used_affine_ else best
+        self.initialization_objectives_ = [r.history[0][2] for r in runs] or [baseline.fun]
+        history = best.history if runs else best.history[-1:]
+        self.initial_loss_ = history[0][1] * loss_scale
+        self.initial_objective_ = history[0][2]
+        self.loss_curve_ = [f * loss_scale for _, f, _ in history[1:]]
+        self.objective_curve_ = [v for _, _, v in history[1:]]
+        self.loss_ = final.history[-1][1] * loss_scale
+        self.objective_ = final.fun
+        self.n_iter_ = sum(r.nit for r in runs)
+        self.n_accepted_ = len(self.loss_curve_)
+        self.n_evaluations_ = self.n_iter_ + len(runs)
+        self.converged_ = best.success
+        self.message_ = (
+            "Local tolerance reached."
+            if best.success
+            else "Trial budget or numerical limit reached before tolerance."
         )
-        affine_loss = loss_and_gradient(design @ affine[:, 0], y, self.loss)[0]
-        affine_objective = affine_loss + penalty(affine.ravel())
-        self.used_affine_ = bool(affine_objective < result.fun)
-        coefficients = affine.copy() if self.used_affine_ else result.x.reshape(shape).copy()
-        self.loss_ = (affine_loss if self.used_affine_ else result.loss) * loss_scale
-        self.objective_ = affine_objective if self.used_affine_ else float(result.fun)
-        self.n_iter_, self.n_evaluations_ = int(result.nit), int(result.nfev)
-        self.n_accepted_ = len(self.objective_curve_)
-        self.converged_, self.message_ = bool(result.success), str(result.message)
-        self.model_decrease_, self.duality_gap_ = result.model_decrease_bound, result.model_gap
+        self.model_decrease_ = best.model_decrease_bound
+        self.duality_gap_ = best.model_gap
 
-        expanded = np.zeros((scaler.n_features_in_ + 1, shape[1]))
-        expanded[penalty.free] = coefficients
-        coefficients = expanded
+        coefficients = np.zeros((n_features + 1, penalty.shape[1]))
+        coefficients[penalty.free] = affine if self.used_affine_ else best.x.reshape(penalty.shape)
         coefficients[1:] /= scaler.scale_[:, None]
         coefficients[0] -= scaler.mean_ @ coefficients[1:]
         coefficients *= target_scale
-        coefficients[0, i == j] += target_mean
+        coefficients[0, diagonal] += target_mean
         if self.max_iter and not self.converged_:
             warnings.warn(
-                f"Proximal bundle stopped: {self.message_}", ConvergenceWarning, stacklevel=2
+                f"Spectral fit stopped. {self.message_}", ConvergenceWarning, stacklevel=2
             )
         return SpectralModel(coefficients, self.dim, eig_idx)

@@ -1,7 +1,7 @@
-"""Spectral neurons with scikit-learn integration and proximal bundle fitting."""
+"""Spectral neurons with scikit-learn integration and spectral Gauss–Newton fitting."""
 
-from spectral_neuron.estimator import SpectralNeuron
-from spectral_neuron.fitting import ProximalBundleFitter
-from spectral_neuron.model import SpectralModel
+from .estimator import SpectralNeuron
+from .fitting import SpectralGaussNewtonFitter
+from .model import SpectralModel
 
-__all__ = ["ProximalBundleFitter", "SpectralModel", "SpectralNeuron"]
+__all__ = ["SpectralGaussNewtonFitter", "SpectralModel", "SpectralNeuron"]

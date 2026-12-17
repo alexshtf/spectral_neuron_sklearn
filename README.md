@@ -1,17 +1,17 @@
 # Spectral neuron component
 
-A nonlinear model for regression and binary classification, with a scikit-learn
-interface. Its prediction is one eigenvalue of a learned, input-dependent
-symmetric matrix. Namely, a spectral neuron combines learned symmetric matrices using the input features
-as weights, then returns one eigenvalue:
+A spectral neuron is a nonlinear model for regression and binary classification
+with a scikit-learn interface. It combines learned symmetric matrices using the
+input features as weights and returns one eigenvalue.
 
 $$
-A(x) = A_0 + \sum_{i=1}^{n} x_i A_i,
-\qquad f(x) = \lambda_k(A(x)).
+\boldsymbol A(\boldsymbol x) = \boldsymbol A_0 + \sum_{i=1}^{n} x_i \boldsymbol A_i,
+\qquad f(\boldsymbol x) = \lambda_k(\boldsymbol A(\boldsymbol x)).
 $$
 
-Taking an eigenvalue introduces nonlinearity. So we obtain a model whose performance and expressive power scales with matrix dimensions,
-while retaining some of the simplicity and interpretability of linear models. 
+The matrix dimension controls model capacity. A dimension of one gives an
+affine model. Larger matrices allow nonlinear predictions while retaining a
+sensitivity bound for each feature.
 
 Uses NumPy, SciPy, and scikit-learn. Requires Python 3.12 or newer.
 
@@ -78,11 +78,12 @@ eigenvalue as a single feature column, including for classification.
 After fitting, `neuron.feature_strengths_` gives one sensitivity bound per input
 feature for the raw eigenvalue output; see [feature strengths](docs/explanation.md#feature-strengths).
 
-Fitting selects the best of `n_init=50` convex affine fits of random spectral
-features, then refines the matrices with a full-batch proximal bundle method.
-All three losses are exact. Inputs and regression targets are scaled internally;
-predictions and feature strengths use the original units. No learning rate is
-needed.
+Fitting uses spectral Gauss–Newton with rank-one relaxation (SGN-R1).
+The same solver fits an affine baseline and refines random perturbations of
+that baseline. It scores trials with the exact loss and regularizer. Inputs
+and regression targets are scaled internally. Predictions and feature
+strengths use the original units. The dense quadratic solve is best suited
+to moderate parameter counts.
 
 `alpha=0` is unregularized. A positive `alpha` penalizes the sum of feature
 matrix operator norms in standardized coordinates and can set entire feature
@@ -105,13 +106,15 @@ without rescaling, so their diameters use the original indicator units.
 Ungrouped columns keep their individual penalties in standardized coordinates.
 The fitter does not check whether inputs are actually one-hot encoded.
 
-Defaults are `max_iter=300` and `tol=1e-6`. The iteration budget counts every
-trial, including rejected steps; `max_iter=0` returns the better initialization
-or affine baseline. The final model is always compared with that baseline using
-the training objective.
+Defaults are `n_init=3`, `max_iter=150` and `tol=1e-6`. The trial budget is split
+over starts and includes rejected steps. The affine solve has a separate budget.
+The fitter returns the model with the lowest training objective among all
+starts and the affine baseline. With `max_iter=0`, it scores the starts
+without refining them. With `dim=1`, it only fits the affine model.
 
-`loss_curve_` records accepted training losses in original units;
-`objective_curve_` records their standardized, penalized objectives.
+For the best nonlinear run, `loss_curve_` records training losses in original
+units after accepted steps. `objective_curve_` records the corresponding
+standardized, penalized objectives.
 `converged_`, `message_`, `model_decrease_`, and `duality_gap_` describe
 termination. A small local model decrease is not a general nonsmooth
 stationarity certificate. Budget exhaustion or numerical failure with a
@@ -122,19 +125,19 @@ See [initialization and training](docs/explanation.md#initialization), or
 
 ## Fitting without the estimator
 
-`ProximalBundleFitter` exposes the same fitting procedure directly. Its `fit` method
-returns an inference-only `SpectralModel`:
+`SpectralGaussNewtonFitter` exposes the same fitting procedure directly.
+Its `fit` method returns an inference-only `SpectralModel`.
 
 ```python
-from spectral_neuron import ProximalBundleFitter
+from spectral_neuron import SpectralGaussNewtonFitter
 
-fitter = ProximalBundleFitter(dim=5, random_state=7)
+fitter = SpectralGaussNewtonFitter(dim=5, random_state=7)
 model = fitter.fit(X, y)
 print(model([[0.2], [0.6]]))
 print(fitter.loss_, fitter.message_)
 ```
 
-For direct `loss="log_loss"` fitting, encode classes as 0 and 1; the model
+For direct `loss="log_loss"` fitting, encode classes as 0 and 1. The model
 returns logits. `SpectralNeuron` handles arbitrary binary class labels.
 
 ## Understand the model

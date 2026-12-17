@@ -2,7 +2,7 @@ import numpy as np
 import pytest
 from sklearn.base import clone
 
-from spectral_neuron import ProximalBundleFitter, SpectralNeuron
+from spectral_neuron import SpectralGaussNewtonFitter, SpectralNeuron
 from spectral_neuron._penalty import SpectralPenalty
 from spectral_neuron.model import _symmetric_matrices
 
@@ -60,7 +60,7 @@ def test_grouped_fit_matches_scalar_solution_or_removes_groups_exactly(loss, dim
     levels = np.repeat(np.arange(3), 16)
     X = np.column_stack((np.eye(3)[levels], np.eye(2)[np.arange(48) % 2]))
     y = (np.arange(48) % 16 < (4 + 4*levels)).astype(float) if loss == "log_loss" else 100 + 20*(levels-1)
-    fitter = ProximalBundleFitter(
+    fitter = SpectralGaussNewtonFitter(
         dim=dim, loss=loss, alpha=alpha, onehot_groups=[[2, 3, 1], [5, 4]],
         n_init=2, max_iter=50, random_state=7,
     )
