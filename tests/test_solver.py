@@ -84,13 +84,15 @@ def test_dual_bound_brackets_known_optimum(alpha, dim, groups):
         d = t - x
         return pen(x) - pen(t) - g @ d - d @ H @ d / 2
 
-    t, _, gain, bound, u = _step(x, g, B, mu, pen, np.zeros_like(dual), 1e-12, pen(x))
+    t, cost, _, gain, bound, u = _step(x, g, B, mu, pen, np.zeros_like(dual), 1e-12, pen(x))
+    assert cost == pen(t)
     np.testing.assert_allclose(u, pen.project(u)[0], atol=2e-13)
     assert gain == pytest.approx(decrease(t))
     assert 0 < gain <= decrease(optimum) + 1e-9
     assert decrease(optimum) <= bound + 1e-9
     # At the optimal dual, the raw solve, projection and recovery all agree.
-    t, _, gain, bound, _ = _step(x, g, B, mu, pen, dual, 1e-12, pen(x))
+    t, cost, _, gain, bound, _ = _step(x, g, B, mu, pen, dual, 1e-12, pen(x))
+    assert cost == pen(t)
     np.testing.assert_allclose(t, optimum, atol=1e-10)
     assert bound == pytest.approx(gain, abs=1e-10)
 
@@ -149,18 +151,18 @@ def test_repeated_spectra_and_zero_residuals_have_finite_steps(loss):
 
 @pytest.mark.parametrize("loss", ["squared_error", "absolute_error", "log_loss"])
 def test_local_slopes_support_each_exact_loss_up_to_reported_error(loss):
-    from spectral_neuron._loss import loss_and_gradient
-    from spectral_neuron._solver import _loss_model
+    from spectral_neuron._loss import linearize, loss_model
 
     rng = np.random.default_rng(2026)
     z = rng.normal(size=74)
     y = np.arange(len(z)) % 2 if loss == "log_loss" else z + rng.normal(scale=0.08, size=z.shape)
     z[1::5] = y[1::5]
-    f, derivative = loss_and_gradient(z, y, loss)
+    f, interval, curvature = loss_model(z, y, loss)
+    lo, hi = interval
     radius = 0.13
-    a, w, (lo, hi) = _loss_model(z, y, loss, derivative, radius)
+    a, w = linearize(z - y, interval, curvature, radius)
     assert np.all((lo <= a) & (a <= hi))
-    slack = (derivative - a) @ (z - y)
+    slack = np.maximum((lo - a) * (z - y), (hi - a) * (z - y)).sum()
     assert np.all(w >= 0)
     assert 0 <= slack <= radius / 4 + 1e-15
     if loss == "absolute_error":
@@ -169,4 +171,4 @@ def test_local_slopes_support_each_exact_loss_up_to_reported_error(loss):
     else:
         assert slack == 0
     for t in [y, z, *rng.normal(size=(10, len(y)))]:
-        assert loss_and_gradient(t, y, loss)[0] >= f + a @ (t - z) - slack - 1e-13
+        assert loss_model(t, y, loss)[0] >= f + a @ (t - z) - slack - 1e-13

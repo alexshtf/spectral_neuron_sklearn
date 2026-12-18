@@ -11,29 +11,35 @@ and [`_solver.py`](../src/spectral_neuron/_solver.py).
 
 ## The loop in brief
 
-Keep the width fixed for the entire fit. At a center compute the
-prediction and its exact Jacobian, then build the usual spectral
-Gauss–Newton metric with rank-one relaxation. Let $U$ be the upper
-bound on model improvement below. It splits into a bound $U_0$ for
-fixed slopes and their mean supporting-line error $\bar e$.
+At each center, the fitter computes the exact prediction and first
+derivative at the chosen width. The quadratic metric uses the Jacobian,
+one neighboring eigenvector per example and the last accepted step.
+
+One function $E$ measures the error of the chosen loss slopes at any
+residual. The [certificate](#a-certificate-from-any-feasible-dual-point)
+uses it twice. At the center it corrects the stopping bound. At the
+linearized trial it corrects the primal-dual gap. Smooth losses have
+$E=0$ for every residual.
 
 ```text
-repeat at the current center
-    propose a trial by solving the damped quadratic at feasible slopes
-    form U = U₀ + mean slope error
-    if U meets the tolerance, return the center
-    if the error dominates below the cap, tighten the slopes and restart this pass
-    if the proposal is accurate enough or damping is at the cap
-        score the actual regularized objective
-        if the drop is at least η U, accept and start a new center
-    if already at the cap, project both sets of dual variables
-    otherwise raise damping up to the cap
+build a metric at the current center
+repeat using that metric
+    solve the damped quadratic at feasible slopes
+    form U = U₀ + E(r)
+    if U meets tolerance, return the center
+    below the damping cap
+        if E(r) dominates, tighten the slopes and rebuild at this center
+        if the fixed-slope gain is below U₀/2, raise damping and retry
+    score the exact objective at the recovered trial
+    if it drops by at least η U, accept and build at the new center
+    if below the cap, raise damping
+    otherwise refine both duals with the last raw step
 ```
 
 The [implementation details](explanation.md#penalty-and-trial-acceptance)
-specify projection accuracy, slope refinement and damping after acceptance.
-Ordinary trials can use a much smaller damping than a full majorization
-step. The bound derived below supplies the cap for retries.
+give the damping and accuracy rules. Only a scored trial spends a unit of
+the trial budget. The cap below guarantees that retries can eventually
+use a fixed metric.
 
 ## Two projections from one table of windows
 
@@ -82,7 +88,9 @@ Sorted order puts each sum of positive parts in a contiguous window.
 The first maximum includes index $k$ and the second admits the empty
 sum. The excess reaches $e$ precisely when some left window beats every
 right window by at least $e$. Solving those linear inequalities for $s$
-gives the formula. The code shares the two prefix sums and window lengths.
+gives the formula. Both projections use the same prefix sums and window lengths.
+Clipping $\lambda_i-z$ to $[-\tau,\tau]$ before dividing by $\tau$
+avoids overflow from a distant eigenvalue and a tiny width.
 This uses $O(d^2)$ work per affected row after the eigensolve.
 
 With $\boldsymbol V$ the eigenvectors and
@@ -170,7 +178,7 @@ $$
 $$
 
 There is no extra factor of two because both remainders are nonnegative.
-The same constant holds globally for the gradient at positive width.
+For positive width the gradient is globally $1/\tau$-Lipschitz.
 Indeed, each reflected projection $2\Pi_{K_j}-\mathrm{Id}$ is nonexpansive
 by firm nonexpansiveness of convex projection. Half the difference of
 the two reflections equals the difference of the projections, so
@@ -186,15 +194,18 @@ the trace-one positive semidefinite gradient, or Weyl's inequality at zero width
 
 Let $\boldsymbol x$ denote all free coefficients packed isometrically,
 $\boldsymbol X$ the design including the bias, $z_i$ the predictions,
-$r_i=z_i-y_i$, and $\boldsymbol J$ the full prediction Jacobian. Define
-the first-order loss changes by
+$r_i=z_i-y_i$, and $\boldsymbol J$ the full prediction Jacobian. For
+squared and logistic loss let $I_i=\{\ell_i'(z_i)\}$. For absolute loss
+let $I_i=[-1,1]$. With the support function
+$\sigma_I(v)=\max_{a\in I}av$, define the first-order loss change by
 
 $$
-h_i(t)=\begin{cases}
-\ell'_i(z_i)t & \text{for squared and logistic loss},\\
-|r_i+t|-|r_i| & \text{for absolute loss}.
-\end{cases}
+h_i(t)=\sigma_{I_i}(r_i+t)-\sigma_{I_i}(r_i).
 $$
+
+This gives $\ell'_i(z_i)t$ for smooth losses and $|r_i+t|-|r_i|$
+for absolute loss. Both are convex in $t$ and have the correct
+directional derivatives at zero.
 
 Put $P=\alpha R$ and define
 
@@ -247,7 +258,7 @@ two residuals are $r=t-1-\tau/4>0$. The mean loss is $r/2$.
 Let $\boldsymbol A,\boldsymbol B$ be arbitrary symmetric changes to the
 bias and feature matrix. Set $\boldsymbol E(u)=\boldsymbol A+u\boldsymbol B$
 and $p(u)=\langle\nabla f_\tau(\boldsymbol W(u)),\boldsymbol E(u)\rangle$.
-The earlier symmetric interval method minimizes
+Consider a method that minimizes
 
 $$
 \frac14\sum_{i=1}^4\left(
@@ -308,53 +319,83 @@ being an upper bound. A missing neighbor or zero slope contributes zero.
 
 ## A certificate from any feasible dual point
 
-At one center use a fixed metric
-$\boldsymbol H=\boldsymbol B+\mu\boldsymbol I+\rho\boldsymbol D^\top\boldsymbol D$,
-where $\boldsymbol B$ includes the rank-one relaxation. Consider the
-strongly convex model
-$Q(\boldsymbol s)=q_{\boldsymbol x}(\boldsymbol s)+
-\boldsymbol s^\top\boldsymbol H\boldsymbol s/2$.
+Stack the residuals and penalty differences. The two parts of the
+first-order model are now **one support function**. Use the same
+scaling as the solver, with each loss slope divided by $N$.
 
-The penalty is $P(\boldsymbol x)=\max_{\boldsymbol u\in K}
-\langle\boldsymbol u,\boldsymbol D\boldsymbol x\rangle$.
-Each feature or categorical block in $K$ has one budget $\alpha$ on
-the sum of nuclear norms. Anchors are omitted from the free coordinates.
-When $\alpha=0$, the operator and dual vector have zero rows.
+$$
+\boldsymbol v=\begin{bmatrix}\boldsymbol r\\ \boldsymbol D\boldsymbol x\end{bmatrix},
+\quad \boldsymbol T=\begin{bmatrix}\boldsymbol J\\ \boldsymbol D\end{bmatrix},
+\quad \boldsymbol a=\begin{bmatrix}\boldsymbol\beta/N\\ \boldsymbol u\end{bmatrix}
+\in C=\left(\prod_i (I_i/N)\right)\times K .
+$$
 
-For squared and logistic loss take $\beta_i=\ell'_i(z_i)$. For absolute
-loss allow every $\beta_i\in[-1,1]$. Write $e_i=0$ in the smooth cases
-and $e_i=|r_i|-\beta_i r_i$ for absolute loss. Thus
-$h_i(t)=\max_{\beta_i}(\beta_i t-e_i)$.
-The code stores slopes already divided by $N$. For any feasible
-$(\boldsymbol\beta,\boldsymbol u)$ put
+Here $\boldsymbol D$ returns feature matrices and categorical differences.
+Each block of $K$ has a budget $\alpha$ on the sum of nuclear norms.
+Thus $\sigma_K(\boldsymbol D\boldsymbol x)=P(\boldsymbol x)$. At
+$\alpha=0$ the penalty block has zero rows. With the relaxed metric
+$\boldsymbol B$, define
 
 $$
 \begin{aligned}
-\boldsymbol c&=\boldsymbol J^\top\boldsymbol\beta/N+
-                    \boldsymbol D^\top\boldsymbol u,\qquad
-\boldsymbol d=-\boldsymbol H^{-1}\boldsymbol c,\\
-U&=\frac1N\sum_i e_i+P(\boldsymbol x)
-       -\langle\boldsymbol u,\boldsymbol D\boldsymbol x\rangle
-       -\frac12\boldsymbol c^\top\boldsymbol d .
+\boldsymbol H&=\boldsymbol B+\mu\boldsymbol I+\rho\boldsymbol D^\top\boldsymbol D,\\
+Q(\boldsymbol s)&=\sigma_C(\boldsymbol v+\boldsymbol T\boldsymbol s)
+  -\sigma_C(\boldsymbol v)+\tfrac12\|\boldsymbol s\|_{\boldsymbol H}^2.
 \end{aligned}
 $$
 
-Fixing the two dual variables and minimizing the resulting quadratic in
-$\boldsymbol s$ gives $-U$. Hence $0\le-\min Q\le U$ even if the
-inner loop is truncated. Minimizing $U$ over the two compact convex dual
-sets gives equality by convex duality. The recovered trial $\boldsymbol t$
-need only satisfy
+### Complete one square
+
+The support error at any argument is
+$\Delta(\boldsymbol z)=\sigma_C(\boldsymbol z)-\boldsymbol a^\top\boldsymbol z\ge0$.
+Use the feasible dual point **before** the last projection. Set
+$\boldsymbol c=\boldsymbol T^\top\boldsymbol a$ and solve for the raw step
+$\boldsymbol d=-\boldsymbol H^{-1}\boldsymbol c$. Completing the square gives
 
 $$
-F_\tau(\boldsymbol x)-F_\tau(\boldsymbol t)\ge\eta U>0.
+\begin{aligned}
+U &= \Delta(\boldsymbol v)+\tfrac12\|\boldsymbol d\|_{\boldsymbol H}^2,\\
+U+Q(\boldsymbol s)
+  &=\Delta(\boldsymbol v+\boldsymbol T\boldsymbol s)
+    +\tfrac12\|\boldsymbol s-\boldsymbol d\|_{\boldsymbol H}^2 .
+\end{aligned}
 $$
 
-The implementation uses $\eta=\sqrt{\epsilon_{\rm mach}}$ as a small
-fixed sufficient-decrease fraction. The trial score always uses the
-actual predictor, loss and penalty. The local bound is deliberately one
-sided. Strong convexity gives $\|\boldsymbol s_*\|_{\boldsymbol H}^2\le 2U$
-for the exact minimizer of the model. A large metric can give small
-predicted improvement far from a Euclidean stationary point.
+Both terms on the right are nonnegative. Since $Q(\boldsymbol 0)=0$,
+$0\le-\min Q\le U$ after any number of projections.
+At the exact model minimizer, optimality gives a maximizing support
+point with $\boldsymbol T^\top\boldsymbol a=-\boldsymbol H\boldsymbol s$.
+Both terms then vanish, so minimizing $U$ over $C$ gives equality.
+
+### Evaluate the same identity in blocks
+
+The loss part of $\Delta$ is
+$E(\boldsymbol z)=\sum_i(\sigma_{I_i}(z_i)-\beta_i z_i)/N$.
+It vanishes for singleton intervals. Let $\boldsymbol t$ be the trial
+after projection and recovery, $\boldsymbol s=\boldsymbol t-\boldsymbol x$
+and $\boldsymbol g=\boldsymbol J^\top\boldsymbol\beta/N$. The code uses
+
+$$
+\begin{aligned}
+U_0&=P(\boldsymbol x)-\langle\boldsymbol u,\boldsymbol D\boldsymbol x\rangle
+       -\tfrac12\boldsymbol c^\top\boldsymbol d,\\
+G_0&=P(\boldsymbol x)-P(\boldsymbol t)-\boldsymbol g^\top\boldsymbol s
+       -\tfrac12\|\boldsymbol s\|_{\boldsymbol H}^2,\\
+U&=U_0+E(\boldsymbol r),\\
+U+Q(\boldsymbol s)&=U_0-G_0+E(\boldsymbol r+\boldsymbol J\boldsymbol s).
+\end{aligned}
+$$
+
+The last line is the reported primal-dual gap. Compute $P(\boldsymbol t)$
+once for both $G_0$ and the actual trial score. This also handles groups
+whose pairwise differences change during recovery.
+
+The acceptance rule is
+$F_\tau(\boldsymbol x)-F_\tau(\boldsymbol t)\ge\eta U>0$
+with $\eta=\sqrt{\epsilon_{\rm mach}}$. Strong convexity gives
+$\|\boldsymbol s_*\|_{\boldsymbol H}^2\le 2U$ at the exact model
+minimizer. A large metric can give small predicted improvement far from
+a Euclidean stationary point.
 
 ### Why the slope error matters
 
@@ -374,46 +415,44 @@ the damping cap and checks that the joint update finds the median.
 ## Why retries terminate
 
 Assume exact arithmetic, a fixed positive width, positive numerical floors,
-a positive tolerance and no budget limit. Each rebuild caused by the
-absolute-loss error reduces its radius by at least a factor of four, down
-to its floor. After finitely many such rebuilds, repeated failed trials
-reach the damping cap $\max(L,\text{roundoff floor})$ by geometric growth.
+a positive tolerance and no budget limit. A clipped absolute-loss slope
+with radius $\delta$ has
+$E(\boldsymbol r)\le\delta/4$. A rebuild requires this error to exceed
+the next radius $\max(\epsilon_{\rm mach},U_0)$, so every such rebuild
+shrinks the radius by at least a factor of four. After finitely many such
+rebuilds, repeated failed trials reach the damping cap
+$\max(L,\text{roundoff floor})$ by geometric growth.
 There the metric is frozen and $Q$ majorizes the actual objective change.
 
-At the cap every retry takes between one and twelve penalty projections.
-Only the last one also projects the loss slopes, using the same raw
-$\boldsymbol d$ as that penalty projection. With $\theta=1/3$, let
-$w_i$ be the nonnegative loss metric weights, and
-$c_i=\theta w_i+\mu/\kappa$. The simultaneous updates are
+At the cap every retry takes one to twelve penalty projections.
+The last one also projects the loss slopes using the same raw step.
+The joint update follows from $\nabla U=-(\boldsymbol v+\boldsymbol T\boldsymbol d)$.
+Let $c_i=w_i/3+\mu/\kappa$ for nonnegative metric weights $w_i$. Then
 
 $$
-\begin{aligned}
-\boldsymbol u^+&=\Pi_K\big(\boldsymbol u+\rho\boldsymbol D(\boldsymbol x+\boldsymbol d)\big),\\
-\beta_i^+&=\Pi_{I_i}\big(\beta_i+c_i(r_i+(\boldsymbol J\boldsymbol d)_i)\big),
-\end{aligned}
+\boldsymbol S=\operatorname{diag}\big(c_1/N,\ldots,c_N/N,\rho\boldsymbol I\big),
+\qquad
+\boldsymbol a^+=\Pi_C\!\left(\boldsymbol a+
+       \boldsymbol S(\boldsymbol v+\boldsymbol T\boldsymbol d)\right).
 $$
 
-where each $I_i$ is its allowed slope interval, a singleton for the
-smooth losses. These are projected gradient steps on $U$, with step
-sizes $\rho$ and $Nc_i$. In fact the rank-one relaxation preserves at
-least a fraction $\theta$ of the full positive semidefinite metric, and
-$\boldsymbol J^\top\boldsymbol J/N\preceq\kappa\boldsymbol I$.
-Consequently
+Projection clips the slopes and projects each penalty block onto its
+nuclear-norm budget. Scaling by $\boldsymbol S$ is constant within each
+block, so Euclidean projection also minimizes distance in the inverse
+step metric. The rank-one relaxation keeps at least one third of the
+original curvature, and $\boldsymbol J^\top\boldsymbol J/N\preceq\kappa\boldsymbol I$.
+Thus
 
 $$
-\boldsymbol H\succeq
-\rho\boldsymbol D^\top\boldsymbol D+
-\boldsymbol J^\top\operatorname{diag}(c_i)\boldsymbol J/N .
+\boldsymbol H\succeq\boldsymbol T^\top\boldsymbol S\boldsymbol T
+\quad\Longrightarrow\quad
+\nabla^2 U=\boldsymbol T\boldsymbol H^{-1}\boldsymbol T^\top
+\preceq\boldsymbol S^{-1}.
 $$
 
-For $\boldsymbol C=[\boldsymbol D^\top,\boldsymbol J^\top/N]$ and
-$\boldsymbol S=\operatorname{diag}(\rho\boldsymbol I,N\operatorname{diag}(c_i))$,
-this says $\boldsymbol H\succeq\boldsymbol C\boldsymbol S\boldsymbol C^\top$.
-Hence $\nabla^2 U=\boldsymbol C^\top\boldsymbol H^{-1}\boldsymbol C
-\preceq\boldsymbol S^{-1}$ on the allowed coordinates. Projection
-optimality and the quadratic expansion decrease $U$ by at least half
-the squared $\boldsymbol S^{-1}$ norm of the update. The same argument
-works on penalty coordinates alone.
+By projection optimality and the quadratic expansion, $U$ decreases by
+at least $\|\boldsymbol a^+-\boldsymbol a\|_{\boldsymbol S^{-1}}^2/2$.
+The same argument holds when only the penalty block is updated.
 
 If rejections persisted, those updates would vanish. The feasible sets
 are compact, and a joint projection occurs at least once every twelve
@@ -448,14 +487,14 @@ $$
 -\min_{\|\boldsymbol s\|_2\le a} q_{\boldsymbol x}(\boldsymbol s).
 $$
 
-Write $U=E+\boldsymbol c^\top\boldsymbol H^{-1}\boldsymbol c/2$, with
-$E\ge0$ the sum of the two supporting-line errors. Since
-$q_{\boldsymbol x}(\boldsymbol s)\ge\boldsymbol c^\top\boldsymbol s-E$,
+Write $U=e+\boldsymbol c^\top\boldsymbol H^{-1}\boldsymbol c/2$, with
+$e=\Delta(\boldsymbol v)\ge0$.
+Since $q_{\boldsymbol x}(\boldsymbol s)\ge\boldsymbol c^\top\boldsymbol s-e$,
 we have
 
 $$
 0\le\mathcal G_a(\boldsymbol x)
-\le E+a\|\boldsymbol c\|_2\le U+a\sqrt{2MU}.
+\le e+a\|\boldsymbol c\|_2\le U+a\sqrt{2MU}.
 $$
 
 In the first $T$ accepted steps at least one center has

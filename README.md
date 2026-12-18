@@ -108,10 +108,11 @@ feature for the raw output. See [feature strengths](docs/explanation.md#feature-
 Fitting uses spectral Gauss–Newton with rank-one relaxation and a
 [Moreau descent test](docs/moreau.md).
 The same solver fits an affine baseline and refines random perturbations of
-that baseline. It scores trials with the exact loss and regularizer. Inputs
-and regression targets are scaled internally. Predictions and feature
-strengths use the original units. The dense quadratic solve is best suited
-to moderate parameter counts.
+that baseline. [One slope interval](docs/explanation.md#loss-information)
+per example handles all three losses. Each trial score uses the actual
+predictor, loss and regularizer. The solver scales inputs and regression
+targets internally. Predictions and feature strengths use original units.
+The dense quadratic solve works best for moderate parameter counts.
 
 `alpha=0` is unregularized. A positive `alpha` penalizes the sum of feature
 matrix operator norms in standardized coordinates and can set entire feature
