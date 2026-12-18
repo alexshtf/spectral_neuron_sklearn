@@ -2,10 +2,12 @@
 
 from dataclasses import dataclass
 from functools import cache
-from numbers import Integral
+from numbers import Integral, Real
 
 import numpy as np
-from sklearn.utils.validation import check_array, check_scalar
+from sklearn.utils.validation import assert_all_finite, check_array, check_scalar
+
+from ._moreau import _moreau
 
 
 def _resolve_eig_idx(dim: int, eig_idx: int | None) -> int:
@@ -35,7 +37,10 @@ def _symmetric_matrices(packed: np.ndarray, dim: int) -> np.ndarray:
 
 @dataclass(frozen=True, eq=False)
 class SpectralModel:
-    """A fitted scalar neuron ``lambda_k(A0 + sum(x_i * A_i))``.
+    """A fitted scalar neuron on ``A0 + sum(x_i * A_i)``.
+
+    A positive ``smoothing`` uses the shifted Moreau prediction in output
+    units. Zero selects the exact eigenvalue.
 
     ``coefficients`` contains the packed lower triangles of ``A0, A1, ...``.
     Off-diagonal coordinates are multiplied by ``sqrt(2)`` so their Euclidean
@@ -49,9 +54,12 @@ class SpectralModel:
     coefficients: np.ndarray
     dim: int
     eig_idx: int
+    smoothing: float = 0.0
 
     def __post_init__(self) -> None:
         eig_idx = _resolve_eig_idx(self.dim, self.eig_idx)
+        check_scalar(self.smoothing, "smoothing", Real, min_val=0)
+        assert_all_finite(self.smoothing)
         coefficients = check_array(
             self.coefficients, dtype=np.float64, copy=True, ensure_min_samples=2
         )
@@ -66,7 +74,7 @@ class SpectralModel:
         object.__setattr__(self, "eig_idx", eig_idx)
 
     def __reduce__(self):
-        return type(self), (self.coefficients, self.dim, self.eig_idx)
+        return type(self), (self.coefficients, self.dim, self.eig_idx, self.smoothing)
 
     @property
     def n_features(self) -> int:
@@ -90,6 +98,8 @@ class SpectralModel:
     def _predict(self, X: np.ndarray) -> np.ndarray:
         """Evaluate inputs already validated by the model or estimator."""
         packed = X @ self.coefficients[1:] + self.coefficients[0]
-        return np.linalg.eigvalsh(_symmetric_matrices(packed, self.dim))[
-            ..., self.eig_idx
-        ]
+        values = np.linalg.eigvalsh(_symmetric_matrices(packed, self.dim))
+        if not self.smoothing:
+            return values[..., self.eig_idx]
+        z, _, _ = _moreau(values.reshape(-1, self.dim), self.eig_idx, self.smoothing)
+        return z.reshape(values.shape[:-1])[()]

@@ -8,7 +8,7 @@ from sklearn.exceptions import ConvergenceWarning
 
 from spectral_neuron import SpectralNeuron
 from spectral_neuron._penalty import SpectralPenalty
-from spectral_neuron._solver import _products, _quadratic, _step, minimize
+from spectral_neuron._solver import _features, _quadratic, _step, minimize
 from spectral_neuron.model import _symmetric_matrices
 
 
@@ -29,7 +29,10 @@ def test_pair_curvature_directly_in_the_eigenbasis(dim, k):
     slope = rng.normal(size=n)
     slope[::4] = 0
     weight = rng.uniform(size=n)
-    g, B = _quadratic(X, k, values, vectors, slope / n, weight, _products(X))
+    spec = values, vectors, (np.array([], dtype=int), None)
+    features = _features(X, dim * (dim + 1) // 2)
+    J, B = _quadratic(k, spec, slope / n, weight, features, 0.0)
+    g = (X.T @ (slope[:, None] * J / n)).ravel()
     linear = quadratic = 0.0
     for x, y, V, a, w in zip(X, values, vectors, slope, weight):
         M = V.T @ (x @ S.reshape(p, -1)).reshape(dim, dim) @ V
@@ -81,13 +84,13 @@ def test_dual_bound_brackets_known_optimum(alpha, dim, groups):
         d = t - x
         return pen(x) - pen(t) - g @ d - d @ H @ d / 2
 
-    t, gain, bound, u = _step(x, g, B, mu, pen, np.zeros_like(dual), 1e-12)
+    t, _, gain, bound, u = _step(x, g, B, mu, pen, np.zeros_like(dual), 1e-12, pen(x))
     np.testing.assert_allclose(u, pen.project(u)[0], atol=2e-13)
     assert gain == pytest.approx(decrease(t))
     assert 0 < gain <= decrease(optimum) + 1e-9
     assert decrease(optimum) <= bound + 1e-9
     # At the optimal dual, the raw solve, projection and recovery all agree.
-    t, gain, bound, _ = _step(x, g, B, mu, pen, dual, 1e-12)
+    t, _, gain, bound, _ = _step(x, g, B, mu, pen, dual, 1e-12, pen(x))
     np.testing.assert_allclose(t, optimum, atol=1e-10)
     assert bound == pytest.approx(gain, abs=1e-10)
 
@@ -155,7 +158,9 @@ def test_local_slopes_support_each_exact_loss_up_to_reported_error(loss):
     z[1::5] = y[1::5]
     f, derivative = loss_and_gradient(z, y, loss)
     radius = 0.13
-    a, w, slack = _loss_model(z, y, loss, derivative, radius)
+    a, w, (lo, hi) = _loss_model(z, y, loss, derivative, radius)
+    assert np.all((lo <= a) & (a <= hi))
+    slack = (derivative - a) @ (z - y)
     assert np.all(w >= 0)
     assert 0 <= slack <= radius / 4 + 1e-15
     if loss == "absolute_error":

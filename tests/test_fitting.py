@@ -4,7 +4,7 @@ from sklearn.preprocessing import StandardScaler
 
 from spectral_neuron import SpectralGaussNewtonFitter, SpectralModel, fitting
 from spectral_neuron._loss import loss_and_gradient
-from spectral_neuron._solver import _products, _quadratic
+from spectral_neuron._solver import _features, _quadratic
 from spectral_neuron._solver import minimize as solve
 from spectral_neuron.model import _symmetric_matrices
 
@@ -73,20 +73,22 @@ def test_spectral_gradient_and_inverse_coordinate_maps(monkeypatch, eig_idx, los
     C = rng.normal(scale=.2, size=(3, 6))
     C[0, [0, 2, 5]] += [-2, 0, 3]
 
-    def controlled(design, target, k, loss, penalty, x0, max_iter, tol):
+    def controlled(design, target, k, loss, penalty, x0, max_iter, tol, smoothing=0.0):
         if penalty.dim == 1:
-            result = solve(design, target, k, loss, penalty, x0, 0, tol)
+            result = solve(design, target, k, loss, penalty, x0, 0, tol, smoothing)
             result.fun = 1e10
             return result
 
         def fun(t):
-            return solve(design, target, k, loss, penalty, t.ravel(), 0, tol)
+            return solve(design, target, k, loss, penalty, t.ravel(), 0, tol, smoothing)
 
         values, vectors = np.linalg.eigh(_symmetric_matrices(design @ C, 3))
         _, derivative = loss_and_gradient(values[:, k], target, loss)
-        gradient, _ = _quadratic(
-            design, k, values, vectors, derivative, np.ones(len(X)), _products(design)
+        spec = values, vectors, (np.array([], dtype=int), None)
+        J, _ = _quadratic(
+            k, spec, derivative, np.ones(len(X)), _features(design, C.shape[1]), smoothing
         )
+        gradient = (design.T @ (derivative[:, None] * J)).ravel()
         direction = rng.normal(size=C.shape)
         direction /= np.linalg.norm(direction)
         h = 1e-6
@@ -146,8 +148,8 @@ def test_constant_target_survives_scaling_and_affine_guard():
 def test_trial_budget_and_best_run_diagnostics(monkeypatch, budget, expected):
     calls = []
 
-    def record(design, target, k, loss, penalty, x0, max_iter, tol):
-        result = solve(design, target, k, loss, penalty, x0, max_iter, tol)
+    def record(design, target, k, loss, penalty, x0, max_iter, tol, smoothing=0.0):
+        result = solve(design, target, k, loss, penalty, x0, max_iter, tol, smoothing)
         calls.append((max_iter, result))
         return result
 

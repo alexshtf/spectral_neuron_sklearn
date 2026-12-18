@@ -1,7 +1,7 @@
 # How spectral neurons work
 
 A spectral neuron combines learned symmetric matrices using the input features
-as weights, then returns one eigenvalue.
+as weights. With `smoothing=0`, it returns one eigenvalue.
 
 $$
 \boldsymbol A(\boldsymbol x) = \boldsymbol A_0 + \sum_{i=1}^{n} x_i \boldsymbol A_i,
@@ -14,12 +14,44 @@ Eigenvalues are indexed from zero in ascending order. The default selects
 respectively. See [*The Spectral Neuron*, §4](https://arxiv.org/html/2608.08003v2#S4)
 for the theory and the [README](../README.md) for usage.
 
+## The smooth predictor
+
+For `smoothing` equal to a positive width $\tau$, the model takes a
+difference of two shifted Moreau envelopes. This is the construction in
+Alex Shtoff's [*When Eigenvalues Collide*](https://github.com/alexshtf/alexshtf.github.io/blob/ff1edee08927f317efed956ca2bb67c170a72865/_posts/2026-07-01-Spectrum-Moreau.md#L555-L595).
+If $d$ is the matrix dimension, the selected rank from the top is $r=d-k$.
+
+$$
+\begin{aligned}
+C_{j,\tau}(\boldsymbol W)
+  &=\max_{\boldsymbol 0\preceq\boldsymbol P\preceq\boldsymbol I,\ \operatorname{tr}\boldsymbol P=j}
+    \left\{\langle\boldsymbol P,\boldsymbol W\rangle
+        +\frac{\tau}{2}(j-\|\boldsymbol P\|_F^2)\right\},\\
+f_\tau(\boldsymbol W)&=C_{r,\tau}(\boldsymbol W)-C_{r-1,\tau}(\boldsymbol W).
+\end{aligned}
+$$
+
+The solver computes all eigenvalues and eigenvectors once per evaluation.
+When the gaps immediately above and below the chosen eigenvalue are at
+least $\tau$, its value and derivative are unchanged. Treat a missing
+neighbor as an infinite gap. Otherwise the derivative mixes the
+eigenprojectors with nonnegative weights summing to one. The value
+includes a quadratic correction to the weighted average. At a tie the
+gradient is unique.
+
+The width is a model parameter in standardized regression-target units or
+logits. The returned `SpectralModel` rescales it to original target units.
+For the projection formula, a width selection rule and the convergence
+argument, see [Moreau smoothing and descent](moreau.md).
+
 ## Feature strengths
 
 The fitted `SpectralNeuron.feature_strengths_` array has shape
 `(n_features_in_,)` and contains the spectral norms $\|\boldsymbol A_i\|_2$
 of the learned feature matrices, excluding $\boldsymbol A_0$. Each value
-bounds the change in the raw eigenvalue output when only that feature changes.
+bounds the change in the raw output when only that feature changes.
+This holds at positive width because the gradient is positive semidefinite
+with trace one. At zero width it follows from Weyl’s inequality.
 
 $$
 |f(\boldsymbol x + \delta\boldsymbol e_i) - f(\boldsymbol x)|
@@ -57,7 +89,7 @@ unregularized fit. Positive values encourage small feature sensitivities
 and can set whole feature matrices to zero. Each group's diameter replaces
 its individual matrix penalties and measures the largest matrix change
 between any two categories. It bounds the corresponding change in any
-selected eigenvalue.
+prediction, including a smoothed prediction.
 
 For each group, the first listed matrix is fixed to zero throughout fitting,
 even with `alpha=0`. With a complete one-hot encoding, subtracting the
@@ -75,11 +107,13 @@ feature coordinates. Classification targets are encoded as 0 and 1.
 ## Initialization
 
 `SpectralGaussNewtonFitter` uses spectral Gauss–Newton with rank-one
-relaxation (SGN-R1) for both the affine fit and the nonlinear starts.
+relaxation and the same decrease test for the affine fit and the nonlinear starts.
 
 1. Fit a dimension-one model from zero. Embed each coefficient $\beta_i$
-   as $\boldsymbol A_i=\beta_i\boldsymbol I$. Every eigenvalue gives the
-   same affine prediction, and both kinds of penalty retain their values.
+   as $\boldsymbol A_i=\beta_i\boldsymbol I$. Since
+   $f_\tau(t\boldsymbol I)=t+\tau(2k+1-d)/(2d)$, subtract this offset
+   times the identity from the bias. This preserves the scalar prediction
+   and the values of both penalties.
 2. For matrix dimension $d>1$, perturb the free matrix entries to
    break the eigenvalue ties. The fitter packs each lower triangle with
    off-diagonal entries scaled by $\sqrt{2}$ to preserve Frobenius distances.
@@ -97,53 +131,55 @@ them. The affine baseline has a separate budget of 100 trials and uses
 
 ## Spectral Gauss–Newton step
 
-The solver builds a quadratic model of the loss, keeps the penalty exact
-and accepts a trial only when the true objective decreases. A trial that
-delivers its predicted decrease reduces damping for the next step.
-The same loop handles every loss and penalty.
+An iteration proposes a step with a cheap quadratic approximation. The
+acceptance test uses the actual loss and penalty, plus a computable bound
+on how much the local model could improve. The same test works for every
+combination of the supported losses and penalties.
 
-For one example, let $z$ be the selected eigenvalue and $\boldsymbol v$
-its unit eigenvector. The local loss model uses a slope $a$, a curvature
-weight $w$ and a supporting-line error $e$. Write $r=z-y$,
-$m=\max(\lvert r\rvert,\delta)$ and $\sigma(z)=1/(1+\exp(-z))$.
+### Loss information
 
-| Loss | $a$ | $w$ | $e$ |
+For one example, let $z$ be the current prediction, $r=z-y$,
+$m=\max(\lvert r\rvert,\delta)$ and $\sigma(z)=1/(1+\exp(-z))$. The table
+gives the initial slope $a$, the metric weight $w$ and the allowed slopes
+$I$ before averaging over examples.
+
+| Loss | Initial slope | Weight | Allowed slopes |
 |---|---|---|---|
-| Squared error | $2r$ | $2$ | $0$ |
-| Absolute error | $r/m$ | $1/m$ | $\lvert r\rvert-ar$ |
-| Binary log loss | $\sigma(z)-y$ | $\sigma(z)\sigma(-z)$ | $0$ |
+| Squared error | $2r$ | $2$ | $\{2r\}$ |
+| Absolute error | $r/m$ | $1/m$ | $[-1,1]$ |
+| Binary log loss | $\sigma(z)-y$ | $\sigma(z)\sigma(-z)$ | $\{\sigma(z)-y\}$ |
 
-For all three losses, $\ell(z+t,y)\geq\ell(z,y)+at-e$. For absolute
-error, $e\leq\delta/4$. The initial radius $\delta$ equals the
-starting objective. Each new quadratic uses the previous bound on possible
-decrease as its radius. Machine epsilon is the lower limit in both cases.
-Trial scores always use the exact loss.
+For smooth losses the local first-order loss change is $a t$, with $t$
+the predicted change in output. For absolute loss it is exactly
+$\lvert r+t\rvert-\lvert r\rvert$. An allowed slope gives the lower
+bound $a t-e$ where $e=\lvert r\rvert-ar$ for absolute error and zero
+otherwise. The initial clipped slope loses at most $\delta/4$.
 
-A change in the coefficients perturbs the example's matrix by $\boldsymbol E$.
-For a simple eigenvalue its first-order change is
-$\pi=\boldsymbol v^\top\boldsymbol E\boldsymbol v$.
-A nearby eigenvalue can limit this step. Take the neighbor with index
-$h=k-\operatorname{sign}(a)$ in the direction of decreasing loss. Let
-$\boldsymbol u$ be its eigenvector, $b$ the eigenvalue gap,
+### Spectral curvature
+
+Write $\boldsymbol E$ for the change in the example's matrix. Its predicted
+output change is $t=\langle\nabla f_\tau,\boldsymbol E\rangle$. Let
+$\boldsymbol v$ be the eigenvector at index $k$ and $\boldsymbol u$ the
+one at $k-\operatorname{sign}(a)$. The gap $b$ between the pair is floored
+at $\max(\tau,\sqrt{\epsilon_{\rm mach}})$. Put
+$\pi=\boldsymbol v^\top\boldsymbol E\boldsymbol v$,
 $\chi=\boldsymbol u^\top\boldsymbol E\boldsymbol u$ and
-$\omega=\boldsymbol u^\top\boldsymbol E\boldsymbol v$.
-The local model for the change in loss averages the following expression
-over the training examples.
+$\omega=\boldsymbol u^\top\boldsymbol E\boldsymbol v$. The solver averages
 
 $$
-a\pi+\tfrac12 w\pi^2+
-\frac{\lvert a\rvert}{8b}\left[(\pi-\chi)^2+4\omega^2\right].
+\frac{w}{2}t^2 + \frac{|a|}{8b}\left[(\pi-\chi)^2+4\omega^2\right]
 $$
 
-The last term discourages closing a small gap or rotating the eigenvectors
-too far. It vanishes for zero slope or a missing neighbor. The solver uses
-the basis returned by `eigh` at ties and floors the gap at the square root
-of machine epsilon. This is a local approximation to the full spectrum.
+to build its positive semidefinite metric. The pair term is the curvature
+of a shifted two-dimensional envelope at width $2b$. It vanishes for zero
+slope or a missing neighbor. The eigensolver may choose any orthonormal
+basis at a tie. That choice can affect the metric. For positive width it
+leaves the prediction and gradient unchanged.
 
 ### Rank-one relaxation
 
 Write $\boldsymbol g$ and $\boldsymbol B$ for the linear coefficient and
-positive semidefinite curvature of this model in packed coordinates.
+positive semidefinite curvature in packed coordinates.
 The last accepted step $\boldsymbol s$ may still point downhill under the
 current slope and penalty dual estimate. In that case, relax the curvature
 along $\boldsymbol s$ using
@@ -164,46 +200,40 @@ sets the lower limit on damping.
 
 ### Penalty and trial acceptance
 
-Let $\boldsymbol D$ extract ungrouped feature matrices and all within-group
-differences. Each ungrouped matrix has a dual nuclear-norm budget of $\alpha$.
-All differences in a group share one such budget. A single feature is a
-two-level group whose other level is fixed to zero. The bias is free.
-For $\alpha=0$ the operator has zero rows.
+The penalty $P$ is a support function of a linear map $\boldsymbol D$ that
+returns individual matrices and pairwise differences. One dual budget
+$\alpha$ applies to the sum of nuclear norms in each block. A feature
+matrix forms a block by itself. The dual vector is empty for `alpha=0`.
 
-The solver adds $\mu\boldsymbol I+\rho\boldsymbol D^\top\boldsymbol D$
-to the relaxed curvature, with $\rho=(\mu+\alpha)/\max(1,\|\boldsymbol D\|_2)$.
-The extra term makes $\rho$ a safe step size for projected dual ascent.
-Damping $\mu$ starts at one fifth of the mean loss curvature divided by
-the number of packed entries per matrix. The same factor of three controls
-the directional relaxation and changes to damping.
-
-Call the damped curvature $\boldsymbol H$ and let $\boldsymbol c$ denote
-the current packed coefficients. A candidate step $\boldsymbol s$ has
-predicted decrease
+Let $\boldsymbol x$ denote packed coefficients. With damping $\mu$ and
+$\rho=(\mu+\alpha)/\max(1,\|\boldsymbol D\|_2)$, factor
 
 $$
-G=\alpha\left[R(\boldsymbol c)-R(\boldsymbol c+\boldsymbol s)\right]
--\boldsymbol g^\top\boldsymbol s
--\tfrac12\boldsymbol s^\top\boldsymbol H\boldsymbol s.
+\boldsymbol H=\widehat{\boldsymbol B}+\mu\boldsymbol I+
+\rho\boldsymbol D^\top\boldsymbol D.
 $$
 
-A feasible dual point gives an upper bound $U$ on the best possible
-decrease in this model. The gap $U-G$ bounds how much more a better
-step could achieve. The solver reuses a Cholesky factorization for up
-to 12 projections, stopping early if the gap is at most $G$ or $U$
-meets the tolerance. It carries the last dual point into the next attempt.
+One factorization supports up to 12 penalty projections. A feasible dual
+point gives an upper bound $U_0$ on model improvement for the current
+slopes. Projection and recovery give an achievable gain $G$ in that same
+quadratic. The first projection with $U_0\le 2G$ or $U_0$ below the goal
+finishes this attempt. If the projection budget runs out first, increase
+damping and try again. The initial damping is the mean metric weight
+divided by five times the packed matrix width. At the analytic damping cap,
+always score the trial unless the stopping test succeeds.
 
-1. If the mean slope error exceeds both the tolerance and the next radius,
-   rebuild the model at the same point. The new radius is less than a
-   quarter of the previous one because the error is at most $\delta/4$.
-2. Stop when $U$ meets the tolerance. Success also requires the mean slope
-   error to meet it. A numerical limit can prevent further refinement.
-3. Score the trial only if the gap is at most $G$. Accept any strict decrease
-   of the exact penalized objective. Only exact trial scores consume the budget.
-4. Keep one third of the damping when the exact decrease reaches the
-   prediction $G$, and triple it otherwise. An accepted trial can therefore
-   increase damping. Reuse the quadratic when retrying with more damping
-   at the same point.
+The actual stopping bound is $U=U_0+\bar e$, including the mean slope
+error. The next clipping radius is $U_0$ floored at machine epsilon. It
+starts at the initial objective with the same floor. Below the cap, if
+$\bar e$ exceeds both this radius and the goal, rebuild the model with
+the smaller radius.
+
+Accept only if the true objective falls by at least
+$\sqrt{\epsilon_{\rm mach}}\,U$ and strictly decreases. Divide damping by
+three when the trial also earns the predicted gain $G$. Otherwise triple
+it, up to the cap. At a rejected capped trial, also project the loss slopes
+onto their allowed intervals. The [descent proof](moreau.md#why-retries-terminate)
+explains how this resolves zero residuals without a separate solver.
 
 ## Fit diagnostics
 
@@ -228,18 +258,24 @@ the affine baseline wins. With `dim=1` the affine fit supplies the initial
 values and stopping diagnostics, and both curves are empty. An accepted step
 clears the bound and gap until the next local model is built.
 
-The solver stops successfully when both the model decrease bound and the
-mean supporting-line error are at most $\mathrm{tol}\max(1,F)$. Exhausting
+The solver stops successfully when the bound $U$, including the mean
+supporting-line error, is at most $\mathrm{tol}\max(1,F)$. Exhausting
 a positive budget or hitting a numerical limit before that test succeeds
-triggers `ConvergenceWarning`. A small local bound cannot certify stationarity
-at eigenvalue ties or absolute-error kinks. Unregularized logistic loss on
+triggers `ConvergenceWarning`. The bound concerns the current damped model.
+At fixed positive width, accumulation points of accepted iterates are
+directionally stationary in exact arithmetic if there are infinitely many
+accepted steps. The same holds for successful stops as tolerance tends to
+zero on a common initial sublevel set. At zero width the argument applies
+locally where the selected eigenvalues are simple. Unregularized logistic loss on
 separable data has no finite minimizer.
 
 ## Computational cost
 
 The solver caches distinct products of pairs of input columns and combines
 them with eigenvector products in batches. This avoids storing three full
-Jacobians. With $M=pd(d+1)/2$ free parameters, the input cache costs
+Jacobians. After the $O(Nd^3)$ eigensolve, the windows cost $O(N_a d^2)$
+and forming the dense gradients costs $O(N_a d^3)$ for the $N_a$ affected
+samples. With $M=pd(d+1)/2$ free parameters, the input cache costs
 $O(Np^2)$ memory, the dense curvature costs $O(M^2)$ memory and each
 Cholesky factorization takes $O(M^3)$ work. Large feature counts and matrix
 dimensions can make this solver expensive.

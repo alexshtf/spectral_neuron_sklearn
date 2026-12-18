@@ -38,6 +38,7 @@ class SpectralGaussNewtonFitter:
     tol: float = 1e-6
     random_state: int | None = None
     onehot_groups: list[list[int]] | None = None
+    smoothing: float = 0.0
 
     def fit(self, X: np.ndarray, y: np.ndarray) -> SpectralModel:
         """Fit dense numeric arrays and return a model in original units."""
@@ -46,7 +47,7 @@ class SpectralGaussNewtonFitter:
             raise ValueError(f"loss must be one of {LOSSES}; got {self.loss!r}")
         check_scalar(self.n_init, "n_init", Integral, min_val=1)
         check_scalar(self.max_iter, "max_iter", Integral, min_val=0)
-        for name in ("alpha", "tol"):
+        for name in ("alpha", "tol", "smoothing"):
             check_scalar(getattr(self, name), name, Real, min_val=0)
             assert_all_finite(getattr(self, name))
         if self.random_state is not None:
@@ -68,7 +69,7 @@ class SpectralGaussNewtonFitter:
         loss_scale = target_scale**2 if self.loss == "squared_error" else target_scale
         design = np.column_stack((np.ones(len(X)), X))
 
-        # Every scalar affine fit embeds as an identity shift in the full model.
+        # Calibrate the affine candidate in dimension one.
         scalar = SpectralPenalty(n_features, 1, self.alpha, self.onehot_groups)
         linear = np.zeros(design.shape[1])
         affine_budget = 100 + (self.max_iter if self.dim == 1 else 0)
@@ -77,6 +78,9 @@ class SpectralGaussNewtonFitter:
         self.affine_iterations_ = baseline.nit
         diagonal = np.equal(*np.tril_indices(self.dim))
         affine = baseline.x[:, None] * diagonal
+        # On t I the smooth prediction is t plus this rank-dependent shift.
+        # Subtract it once, so even off-center ranks embed the same baseline.
+        affine[0, diagonal] -= self.smoothing * (2 * eig_idx + 1 - self.dim) / (2 * self.dim)
 
         runs = []
         rng = np.random.default_rng(self.random_state)
@@ -86,7 +90,7 @@ class SpectralGaussNewtonFitter:
             for i in range(self.n_init):
                 noise = rng.standard_normal(affine.shape) / np.sqrt(X.shape[1] * self.dim)
                 start = (affine + noise).ravel()
-                run = minimize(*args, start, budget + (i < extra), self.tol)
+                run = minimize(*args, start, budget + (i < extra), self.tol, self.smoothing)
                 runs.append(run)
         best = min(runs, key=lambda r: r.fun, default=baseline)
         self.used_affine_ = bool(baseline.fun <= best.fun)
@@ -121,4 +125,4 @@ class SpectralGaussNewtonFitter:
             warnings.warn(
                 f"Spectral fit stopped. {self.message_}", ConvergenceWarning, stacklevel=2
             )
-        return SpectralModel(coefficients, self.dim, eig_idx)
+        return SpectralModel(coefficients, self.dim, eig_idx, self.smoothing * target_scale)

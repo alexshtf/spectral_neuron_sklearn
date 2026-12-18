@@ -21,7 +21,7 @@ from .fitting import SpectralGaussNewtonFitter
 
 @dataclass(kw_only=True, eq=False, repr=False)
 class SpectralNeuron(ClassNamePrefixFeaturesOutMixin, TransformerMixin, BaseEstimator):
-    """Learn one selected eigenvalue of an affine symmetric matrix pencil.
+    """Learn a selected eigenvalue or its Moreau approximation.
 
     Parameters
     ----------
@@ -42,6 +42,10 @@ class SpectralNeuron(ClassNamePrefixFeaturesOutMixin, TransformerMixin, BaseEsti
         when alpha=0. Grouped inputs are centered without rescaling, so diameter
         uses the supplied input units. Input values are not checked for one-hot
         encoding.
+    smoothing : float, default=0
+        Width of the shifted Moreau envelopes in standardized target units
+        (logits for classification). Zero uses the exact eigenvalue. A positive
+        width changes both training and prediction, including at ties.
     n_init : int, default=3
         Number of independent Gaussian perturbations of the affine baseline.
         Each is refined, and the best competes against the affine baseline.
@@ -51,7 +55,7 @@ class SpectralNeuron(ClassNamePrefixFeaturesOutMixin, TransformerMixin, BaseEsti
         Zero scores each initial point and the affine baseline. The scalar
         baseline has 100 trials, plus this budget when dim is one.
     tol : float, default=1e-6
-        Relative local quadratic decrease tolerance. Zero disables a positive
+        Relative local model decrease tolerance. Zero disables a positive
         threshold. This also controls the affine initialization. A dimension-one
         final fit uses a tolerance of 1e-15. Small model
         decrease does not certify stationarity of the original objective.
@@ -84,7 +88,7 @@ class SpectralNeuron(ClassNamePrefixFeaturesOutMixin, TransformerMixin, BaseEsti
     converged_, message_ : bool, str
         Stopping test for the best nonlinear run, or the scalar solve at dim=1.
     model_decrease_, duality_gap_ : float or None
-        Current quadratic model bound and gap, if available. An accepted step
+        Upper bound on model decrease and the primal-dual gap. An accepted step
         clears them until the next model is built.
     feature_strengths_ : ndarray of shape (n_features_in_,)
         Spectral norms of the feature matrices. Each bounds raw output changes
@@ -100,6 +104,7 @@ class SpectralNeuron(ClassNamePrefixFeaturesOutMixin, TransformerMixin, BaseEsti
     -----
     SpectralGaussNewtonFitter standardizes ungrouped inputs and regression
     targets, then applies spectral Gauss–Newton with rank-one relaxation.
+    The same decrease test applies to the exact and smoothed predictors.
     Each trial uses the exact loss and penalty on the full training set.
     A positive budget and unsuccessful stopping test trigger a ConvergenceWarning.
     """
@@ -113,6 +118,7 @@ class SpectralNeuron(ClassNamePrefixFeaturesOutMixin, TransformerMixin, BaseEsti
     tol: float = 1e-6
     random_state: int | None = None
     onehot_groups: list[list[int]] | None = None
+    smoothing: float = 0.0
 
     def __sklearn_tags__(self):
         tags = super().__sklearn_tags__()
