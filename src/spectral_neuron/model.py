@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 from functools import cache
 from numbers import Integral, Real
+from types import SimpleNamespace
 
 import numpy as np
 from sklearn.utils.validation import assert_all_finite, check_array, check_scalar
@@ -18,21 +19,28 @@ def _resolve_eig_idx(dim: int, eig_idx: int | None) -> int:
 
 
 @cache
-def _symmetric_layout(dim: int) -> tuple[np.ndarray, np.ndarray]:
-    """Index and scale the isometric lower-triangular parameterization."""
+def _layout(dim):
+    """Isometric lower triangle and its inverse map to full matrices."""
     i, j = np.tril_indices(dim)
-    indices = np.empty((dim, dim), dtype=np.intp)
-    indices[i, j] = np.arange(len(i))
-    indices[j, i] = indices[i, j]
-    scale = np.where(i == j, 1.0, 1.0 / np.sqrt(2.0))
-    indices.flags.writeable = False
-    scale.flags.writeable = False
-    return indices, scale
+    index = np.empty((dim, dim), dtype=np.intp)
+    index[i, j] = index[j, i] = np.arange(len(i))
+    scale = np.where(i == j, 1.0, np.sqrt(2.0))
+    inverse = 1 / scale
+    for array in (i, j, index, scale, inverse):
+        array.flags.writeable = False
+    return SimpleNamespace(i=i, j=j, index=index, scale=scale, inverse=inverse)
 
 
 def _symmetric_matrices(packed: np.ndarray, dim: int) -> np.ndarray:
-    indices, scale = _symmetric_layout(dim)
-    return (packed * scale)[..., indices]
+    layout = _layout(dim)
+    return (packed * layout.inverse)[..., layout.index]
+
+
+def _pack_spectrum(vectors, values):
+    """Reconstruct packed symmetric matrices in the supplied eigenbases."""
+    layout = _layout(vectors.shape[-1])
+    matrices = (vectors * values[:, None, :]) @ vectors.swapaxes(1, 2)
+    return matrices[:, layout.i, layout.j] * layout.scale
 
 
 @dataclass(frozen=True, eq=False)

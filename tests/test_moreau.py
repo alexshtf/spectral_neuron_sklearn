@@ -7,10 +7,10 @@ import pytest
 from sklearn.base import clone
 
 from spectral_neuron import SpectralModel, SpectralNeuron
-from spectral_neuron._loss import loss_and_gradient
+from spectral_neuron._loss import linearize, loss_model
 from spectral_neuron._moreau import _moreau
 from spectral_neuron._penalty import SpectralPenalty
-from spectral_neuron._solver import _features, _loss_model, _quadratic, minimize
+from spectral_neuron._solver import _features, _quadratic, minimize
 from spectral_neuron.model import _symmetric_matrices
 
 
@@ -98,12 +98,13 @@ def test_global_remainder_and_damping_bound(loss, width):
         C[0] = 0
     values, V = np.linalg.eigh(_symmetric_matrices(X @ C, d))
     z, blend, margin = _moreau(values, k, width)
+    assert margin == max(width, np.diff(values[:, k - 1:k + 2], axis=1).min())
     y = rng.uniform(size=n)
     y = y.round() if loss == "log_loss" else y
     if loss == "absolute_error":
         y[::2] = z[::2]
-    f, derivative = loss_and_gradient(z, y, loss)
-    a, w, _ = _loss_model(z, y, loss, derivative, 1.0)
+    f, interval, curvature = loss_model(z, y, loss)
+    a, w = linearize(z - y, interval, curvature, 1.0)
     J, _ = _quadratic(k, (values, V, blend), a, w, _features(X, C.shape[1]), width)
     cap = np.sum(X**2) / n * (2 + max(1.0, 2 * np.sqrt(n * (f + pen(C)))) / margin)
     for scale in np.geomspace(1e-5, 10, 35):
@@ -114,11 +115,11 @@ def test_global_remainder_and_damping_bound(loss, width):
         centered = S - np.trace(S, axis1=1, axis2=2)[:, None, None] * np.eye(d) / d
         radius = (centered**2).sum((1, 2)) / (2 * margin)
         assert np.all(abs(trial - z - change) <= radius + 2e-13)
-        model = derivative @ change
+        model = a @ change
         if loss == "absolute_error":
             model = np.mean(abs(z - y + change) - abs(z - y))
         upper = model + pen(C + T) - pen(C) + cap / 2 * np.sum(T**2)
-        true = loss_and_gradient(trial, y, loss)[0] + pen(C + T) - f - pen(C)
+        true = loss_model(trial, y, loss)[0] + pen(C + T) - f - pen(C)
         assert true <= upper + 5e-13
 
 
@@ -180,7 +181,7 @@ def test_smoothed_fit_rescores_in_original_units(loss, groups, alpha):
         penalty = weighted[0] + weighted[-1] + diameter
     else:
         penalty = weighted.sum()
-    score = loss_and_gradient(z / sy, y / sy, loss)[0] + alpha * penalty / sy
+    score = loss_model(z / sy, y / sy, loss)[0] + alpha * penalty / sy
     assert est.objective_ == pytest.approx(score, rel=1e-10, abs=2e-12)
 
 
@@ -205,8 +206,8 @@ def test_repeated_spectra_do_not_depend_on_a_chosen_derivative():
 def test_loss_dual_correction_at_cap_escapes_false_median(groups, alpha, monkeypatch):
     from spectral_neuron import _solver as solver
 
-    # At a triple tie with a small target scale, initial damping clips to
-    # the global bound and the clipped slopes cancel at the wrong median.
+    # The initial slopes cancel at a nonoptimal point. With a small target
+    # scale, damping starts at the analytic cap.
     pen = SpectralPenalty(3, 3, alpha, groups)
     X = np.zeros((3, pen.shape[0]))
     X[:, 0] = 1
@@ -217,7 +218,7 @@ def test_loss_dual_correction_at_cap_escapes_false_median(groups, alpha, monkeyp
 
     def observe(point, g, B, mu, *args):
         out = propose(point, g, B, mu, *args)
-        attempts.append((mu, B, np.linalg.norm(g), out[3]))
+        attempts.append((mu, B, np.linalg.norm(g), out[4]))
         return out
 
     monkeypatch.setattr(solver, "_step", observe)
@@ -252,8 +253,8 @@ def test_uniform_error_bound_including_target_tolerance(loss, dim):
                 radius[rows] = width / 2 * (1 - (weights**2).sum(axis=1))
             assert np.all(abs(z - sharp) <= radius + 3e-15)
             for penalty in (0.0, 0.2):
-                a = loss_and_gradient(z, y, loss)[0] + penalty
-                b = loss_and_gradient(sharp, y, loss)[0] + penalty
+                a = loss_model(z, y, loss)[0] + penalty
+                b = loss_model(sharp, y, loss)[0] + penalty
                 assert abs(a - b) <= tolerance * max(1, min(a, b)) + 1e-14
 
 
@@ -273,8 +274,8 @@ def test_coupled_projection_decreases_joint_dual_objective(groups, loss):
     y = rng.normal(size=n)
     if loss == "log_loss":
         y = (y > 0).astype(float)
-    _, derivative = loss_and_gradient(z, y, loss)
-    beta, w, interval = _loss_model(z, y, loss, derivative, 1.2)
+    _, interval, curvature = loss_model(z, y, loss)
+    beta, w = linearize(z - y, interval, curvature, 1.2)
     packed, B = _quadratic(k, (values, vectors, blend), beta, w, _features(X, q), width)
     J = np.stack([np.kron(a, b) for a, b in zip(X, packed)])
     D = np.kron(pen._operator, np.eye(q))
@@ -293,7 +294,8 @@ def test_coupled_projection_decreases_joint_dual_objective(groups, loss):
     def bound(a, u):
         slope = J.T @ a + D.T @ u.ravel()
         step = np.linalg.solve(H, -slope)
-        gap = (derivative - a) @ (z - y) + pen(x) - u.ravel() @ (D @ x)
+        error = np.mean(abs(z - y)) - a @ (z - y) if loss == "absolute_error" else 0.0
+        gap = error + pen(x) - u.ravel() @ (D @ x)
         return gap - slope @ step / 2, step
 
     u = np.zeros_like(pen.apply(x))
@@ -305,3 +307,89 @@ def test_coupled_projection_decreases_joint_dual_objective(groups, loss):
         decrease = np.sum((new_u - u) ** 2) / rho + np.sum((new_a - beta) ** 2 / rate)
         assert -2e-13 <= new <= old - decrease / 2 + 2e-13
         beta, u = new_a, new_u
+
+
+@pytest.mark.parametrize("k, sign", [(1, -1), (2, 1)])
+def test_tiny_width_and_distant_spectral_outliers(k, sign):
+    values = np.array([[-1e200, 0.0, 0.0, 1e200]])
+    width = 1e-200
+    with np.errstate(over="raise", divide="raise", invalid="raise"):
+        z, (rows, weights), _ = _moreau(values, k, width)
+    np.testing.assert_array_equal(rows, [0])
+    np.testing.assert_array_equal(weights, [[0, 0.5, 0.5, 0]])
+    np.testing.assert_allclose(z / width, [sign / 4])
+
+
+def test_rejected_trials_recover_fractional_slopes_at_the_median():
+    # Every nonzero prediction increases this loss. The two zero residuals
+    # must each acquire a fractional slope to certify the current optimum.
+    pen = SpectralPenalty(1, 3)
+    X = np.c_[np.ones(3), np.zeros(3)]
+    x = np.zeros(np.prod(pen.shape))
+    fit = minimize(X, np.array([0., 0., 1.]), 1, "absolute_error", pen, x, 100, 1e-13, 0.5)
+    assert fit.success and 0 < fit.nit < 100
+    assert len(fit.history) == 1 and fit.model_decrease_bound <= 1e-13
+    np.testing.assert_array_equal(fit.x, x)
+
+
+@pytest.mark.parametrize("loss", ["squared_error", "absolute_error", "log_loss"])
+@pytest.mark.parametrize("groups", [None, [[3, 2, 1]]])
+@pytest.mark.parametrize("alpha", [0.0, 0.09])
+def test_reported_gap_includes_the_recovered_step_and_loss_error(loss, groups, alpha, monkeypatch):
+    from spectral_neuron import _solver as solver
+
+    # Record the first raw solve and the recovered trial. Reconstruct the
+    # loss change independently from the two high-accuracy trace equations.
+    rng = np.random.default_rng(716)
+    pen = SpectralPenalty(5, 3, alpha, groups)
+    p, q = pen.shape
+    X = np.c_[np.ones(23), rng.normal(size=(23, p - 1))]
+    x = rng.normal(size=p * q)
+    values, V = np.linalg.eigh(_symmetric_matrices(X @ x.reshape(p, q), 3))
+    z, mix = reference(values, 1, 1.5)
+    y = rng.normal(size=len(X))
+    if loss == "log_loss":
+        y = (y > 0).astype(float)
+    if loss == "absolute_error":
+        y[::3] = z[::3]
+    captured = {}
+    original = solver._step
+
+    def record(point, g, B, mu, pen, u, goal, cost):
+        result = original(point, g, B, mu, pen, u, goal, cost)
+        assert not u.any()
+        captured.update(B=B, mu=mu, g=g, trial=result[0], raw=result[2])
+        return result
+
+    monkeypatch.setattr(solver, "_step", record)
+    fit = minimize(X, y, 1, loss, pen, x, 1, 1.0e6, 1.5)
+    assert fit.success and fit.nit == 0
+    mu = captured["mu"]
+    rho = (mu + pen.alpha) / np.sqrt(max(1, pen.norm_squared))
+    H = captured["B"] + np.kron(mu * np.eye(p) + rho * pen.gram, np.eye(q))
+    trial, raw = captured["trial"], captured["raw"]
+    delta = trial - x
+    assert np.allclose(delta, raw) == (alpha == 0)
+    W = _symmetric_matrices(X @ delta.reshape(p, q), 3)
+    diagonal = np.diagonal(V.swapaxes(1, 2) @ W @ V, axis1=1, axis2=2)
+    dz = (mix * diagonal).sum(axis=1)
+    if loss == "absolute_error":
+        a = (z - y) / np.maximum(abs(z - y), fit.fun)
+        error = np.mean(abs(z - y) - a * (z - y))
+        change = np.mean(abs(z - y + dz) - abs(z - y))
+    else:
+        error = 0.0
+        a = 2 * (z - y) if loss == "squared_error" else 1 / (1 + np.exp(-z)) - y
+        change = a @ dz / len(y)
+    upper = error + pen(x) - captured["g"] @ raw / 2
+    gain = pen(x) - pen(trial) - change - delta @ H @ delta / 2
+    assert fit.model_decrease_bound == pytest.approx(upper, rel=1e-12, abs=1e-12)
+    assert fit.model_gap == pytest.approx(upper - gain, rel=1e-12, abs=1e-12)
+
+    # The same gap is the sum of support error and recovery distance.
+    # The penalty dual entering this first solve is zero.
+    residual = z - y + dz
+    support = np.mean(abs(residual)) - a @ residual / len(y) if loss == "absolute_error" else 0
+    offset = delta - raw
+    gap = support + pen(trial) + offset @ H @ offset / 2
+    assert fit.model_gap == pytest.approx(gap, rel=1e-12, abs=1e-12)

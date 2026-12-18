@@ -5,6 +5,7 @@ import pytest
 
 from spectral_neuron import SpectralGaussNewtonFitter
 from spectral_neuron import _solver as solver
+from spectral_neuron._loss import linearize, loss_model
 from spectral_neuron._penalty import SpectralPenalty
 
 
@@ -105,7 +106,8 @@ def test_directional_correction_in_solver(monkeypatch, alpha):
 @pytest.mark.parametrize("delta", [solver._EPS, 1e-4, 0.25])
 def test_absolute_supporting_line_error(delta):
     r = delta * np.array([-3.0, -1.0, -0.5, 0.0, 0.5, 1.0, 3.0])
-    a, w, interval = solver._loss_model(r, np.zeros_like(r), "absolute_error", None, delta)
+    _, interval, curvature = loss_model(r, np.zeros_like(r), "absolute_error")
+    a, w = linearize(r, interval, curvature, delta)
     assert interval == (-1 / len(r), 1 / len(r))
     error = (np.sign(r) / len(r) - a) @ r
     slope = a * len(r)
@@ -158,7 +160,7 @@ def test_no_quadratic_cache_for_a_score_only_run(monkeypatch):
     def fail_if_called(*args):
         pytest.fail("A score-only run should not assemble feature products")
 
-    monkeypatch.setattr(solver, "_products", fail_if_called)
+    monkeypatch.setattr(solver, "_features", fail_if_called)
     pen = SpectralPenalty(5, 3)
     x = np.zeros(np.prod(pen.shape))
     fit = solver.minimize(np.ones((7, 6)), np.ones(7), 1, "squared_error", pen, x, 0, 1e-6)
@@ -181,7 +183,7 @@ def test_retries_reuse_model_and_only_exact_scores_count(monkeypatch, bias):
         damping.append(mu)
         intercept, gain, bound = next(attempts)
         trial = np.array([intercept, 0.0])
-        return trial, trial - x, gain, bound, dual
+        return trial, pen(trial), trial - x, gain, bound, dual
 
     monkeypatch.setattr(solver, "_step", propose)
     X = np.array([[1.0, 0.0]])
@@ -191,11 +193,9 @@ def test_retries_reuse_model_and_only_exact_scores_count(monkeypatch, bias):
     assert models[0] is models[1] is models[2]
     assert models[3] is not models[2]
     assert damping[0] < damping[1] < damping[2]
-    if bias == 1.0:
-        assert damping[3] < damping[2]
-    else:
-        # The preceding rejection has already reached the analytic cap.
-        assert damping[3] == damping[2] == 2.0
+    # The affine prediction has zero spectral remainder and cap two.
+    assert damping[2] == 2.0
+    assert damping[3] == pytest.approx(damping[2] / 3 if bias == 1.0 else 2.0)
     assert fit.success and fit.nit == 2
     assert [i for i, _, _ in fit.history] == [0, 2]
     assert fit.fun == pytest.approx((1.0 - bias) ** 2)
@@ -256,3 +256,55 @@ def test_projection_preserves_a_small_budget_on_a_large_matrix():
     projector = np.array([[9.0, 12.0 * np.sqrt(2.0), 16.0]]) / 25
     projected, _ = pen.project(1e10 * projector)
     np.testing.assert_allclose(projected, projector, atol=1e-13, rtol=0)
+
+
+def test_factorization_retry_reuses_the_metric_and_does_not_count_a_trial(monkeypatch):
+    X = np.c_[np.ones(5), np.arange(-2., 3.)]
+    pen = SpectralPenalty(1, 1)
+    factor = solver.dpotrf
+    attempts = []
+
+    def lose_definiteness_once(H, **kwargs):
+        attempts.append(H.copy())
+        if len(attempts) == 1:
+            return H, 1  # The first leading minor is numerically nonpositive.
+        return factor(H, **kwargs)
+
+    monkeypatch.setattr(solver, "dpotrf", lose_definiteness_once)
+    fit = solver.minimize(X, X[:, 1], 0, "squared_error", pen, np.zeros(2), 1, 1e-8)
+    assert len(attempts) == 2 and fit.nit == 1 and len(fit.history) == 2
+    gram = 2 * X.T @ X / len(X)
+    np.testing.assert_allclose(attempts[1] - gram, (attempts[0] - gram) / solver._RETENTION)
+
+
+@pytest.mark.filterwarnings("ignore::sklearn.exceptions.ConvergenceWarning")
+def test_rank_deficient_gram_with_large_absolute_loss_weights():
+    # Accumulating nearly identical rows can put the smallest eigenvalue
+    # a few ulps below zero, even after the ordinary damping floor.
+    X = np.zeros((122, 9))
+    fitter = SpectralGaussNewtonFitter(
+        dim=5, eig_idx=0, loss="absolute_error", alpha=10.0, smoothing=0.1,
+        n_init=1, max_iter=21, tol=0.0, random_state=121,
+    )
+    model = fitter.fit(X, np.zeros(len(X)))
+    assert fitter.objective_ == 0.0
+    np.testing.assert_allclose(model(X), np.zeros(len(X)), atol=1e-15)
+
+
+def test_failed_factorization_at_cap_reports_a_numerical_stop(monkeypatch):
+    # Even if a corrupt Gram matrix cannot be factored at the cap, no
+    # stale certificate or unscored proposal should be reported.
+    attempts = []
+
+    def fail(H, **kwargs):
+        attempts.append(H[0, 0])
+        return H, 1
+
+    monkeypatch.setattr(solver, "dpotrf", fail)
+    X = np.array([[1.0, 0.0]])
+    fit = solver.minimize(X, np.ones(1), 0, "squared_error", SpectralPenalty(1, 1),
+                          np.zeros(2), 5, 1e-6)
+    assert np.all(np.diff(attempts) > 0)
+    assert attempts[-1] == 4.0  # Curvature two plus its safe damping.
+    assert not fit.success and fit.nit == 0 and fit.fun == 1.0
+    assert fit.model_decrease_bound is None and fit.model_gap is None

@@ -149,11 +149,15 @@ $I$ before averaging over examples.
 | Absolute error | $r/m$ | $1/m$ | $[-1,1]$ |
 | Binary log loss | $\sigma(z)-y$ | $\sigma(z)\sigma(-z)$ | $\{\sigma(z)-y\}$ |
 
-For smooth losses the local first-order loss change is $a t$, with $t$
-the predicted change in output. For absolute loss it is exactly
-$\lvert r+t\rvert-\lvert r\rvert$. An allowed slope gives the lower
-bound $a t-e$ where $e=\lvert r\rvert-ar$ for absolute error and zero
-otherwise. The initial clipped slope loses at most $\delta/4$.
+A single rule covers all three rows. Let
+$\sigma_I(v)=\max_{b\in I}bv$. The first-order loss change for a predicted
+increment $t$ is $\sigma_I(r+t)-\sigma_I(r)$. This gives $a t$ for a
+singleton and exactly $|r+t|-|r|$ for absolute error.
+
+At a residual $v$, the chosen slope has error $\sigma_I(v)-av$. Its
+mean over examples is written $E$. The initial clipped slopes satisfy
+$E(\boldsymbol r)\le\delta/4$. The same function of the residual computes
+the [stopping bound and model gap](moreau.md#complete-one-square).
 
 ### Spectral curvature
 
@@ -213,27 +217,33 @@ $$
 \rho\boldsymbol D^\top\boldsymbol D.
 $$
 
-One factorization supports up to 12 penalty projections. A feasible dual
-point gives an upper bound $U_0$ on model improvement for the current
-slopes. Projection and recovery give an achievable gain $G$ in that same
-quadratic. The first projection with $U_0\le 2G$ or $U_0$ below the goal
-finishes this attempt. If the projection budget runs out first, increase
-damping and try again. The initial damping is the mean metric weight
-divided by five times the packed matrix width. At the analytic damping cap,
-always score the trial unless the stopping test succeeds.
+Each attempt uses one Cholesky factorization and up to 12 penalty
+projections. A feasible dual point bounds improvement at fixed loss slopes
+by $U_0$. Projecting it and recovering the coefficients gives a trial with
+gain $G_0$ in that same model. Compute its exact penalty once, including
+any grouped differences changed by recovery. Reuse this value for scoring.
+Stop projecting as soon as $U_0$ meets the goal or $U_0-G_0\le G_0$.
 
-The actual stopping bound is $U=U_0+\bar e$, including the mean slope
-error. The next clipping radius is $U_0$ floored at machine epsilon. It
-starts at the initial objective with the same floor. Below the cap, if
-$\bar e$ exceeds both this radius and the goal, rebuild the model with
-the smaller radius.
+1. **Check the bound.** Stop if $U=U_0+E(\boldsymbol r)$ meets the
+   tolerance. Set the next clipping radius to $U_0$ floored at machine
+   epsilon. The initial radius is the starting objective with the same floor.
+2. **Screen the proposal below the cap.** If the slope error exceeds
+   both the new radius and the goal, rebuild at this center with tighter
+   slopes. Otherwise, if $G_0<U_0/2$, increase damping and retry.
+3. **Score the trial.** Accept a strict decrease of at least
+   $\sqrt{\epsilon_{\rm mach}}\,U$ in the actual regularized objective.
+   Divide damping by three if the drop reaches $G_0$ and triple it
+   otherwise. A new center always uses its own damping bounds.
+4. **Handle rejection.** Triple damping up to the
+   [analytic cap](moreau.md#why-retries-terminate). At the cap, hold
+   the metric fixed and update the loss slopes with the same raw step
+   used for the last penalty projection.
 
-Accept only if the true objective falls by at least
-$\sqrt{\epsilon_{\rm mach}}\,U$ and strictly decreases. Divide damping by
-three when the trial also earns the predicted gain $G$. Otherwise triple
-it, up to the cap. At a rejected capped trial, also project the loss slopes
-onto their allowed intervals. The [descent proof](moreau.md#why-retries-terminate)
-explains how this resolves zero residuals without a separate solver.
+Damping starts at the mean curvature weight divided by five times the
+packed matrix width. Roundoff can make a nearly singular Gram matrix
+indefinite. A failed factorization below the cap uses the same damping
+increase as a rejected proposal and spends no trial. Failure at the cap
+ends this run without a convergence certificate.
 
 ## Fit diagnostics
 

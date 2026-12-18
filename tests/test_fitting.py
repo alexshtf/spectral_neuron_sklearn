@@ -3,7 +3,7 @@ import pytest
 from sklearn.preprocessing import StandardScaler
 
 from spectral_neuron import SpectralGaussNewtonFitter, SpectralModel, fitting
-from spectral_neuron._loss import loss_and_gradient
+from spectral_neuron._loss import linearize, loss_model
 from spectral_neuron._solver import _features, _quadratic
 from spectral_neuron._solver import minimize as solve
 from spectral_neuron.model import _symmetric_matrices
@@ -18,7 +18,7 @@ def test_solver_improves_nonlinear_fit_and_reports_loss_in_original_units(loss):
     y = (np.sin(7*t) > 0).astype(float) if loss == "log_loss" else 100 + 20*np.sin(3*t)
     fitter = SpectralGaussNewtonFitter(dim=5, loss=loss, n_init=4, max_iter=100, random_state=7)
     model = fitter.fit(X, y)
-    exact, _ = loss_and_gradient(model(X), y, loss)
+    exact, _, _ = loss_model(model(X), y, loss)
     assert exact < fitter.initial_loss_ * .9
     assert fitter.loss_ == pytest.approx(exact)
     assert fitter.n_accepted_ == len(fitter.loss_curve_)
@@ -49,15 +49,16 @@ def test_local_rng_is_reproducible_without_changing_global_numpy_state():
 def test_losses_are_means_and_logistic_loss_is_stable_for_extreme_logits():
     prediction = np.array([1.0, 4.0])
     target = np.array([2.0, 2.0])
-    value, gradient = loss_and_gradient(prediction, target, "squared_error")
+    value, (gradient, _), _ = loss_model(prediction, target, "squared_error")
     assert value == pytest.approx(2.5)
     np.testing.assert_allclose(gradient, [-1.0, 2.0])
-    value, gradient = loss_and_gradient(prediction, target, "absolute_error")
+    value, interval, curvature = loss_model(prediction, target, "absolute_error")
+    gradient, _ = linearize(prediction - target, interval, curvature, 0.1)
     assert value == pytest.approx(1.5)
     np.testing.assert_allclose(gradient, [-0.5, 0.5])
 
     with np.errstate(over="raise", invalid="raise"):
-        value, gradient = loss_and_gradient(
+        value, (gradient, _), _ = loss_model(
             np.array([-1000.0, 0.0, 1000.0]), np.array([1.0, 0.0, 0.0]), "log_loss"
         )
     assert value == pytest.approx((2000 + np.log(2)) / 3)
@@ -83,7 +84,8 @@ def test_spectral_gradient_and_inverse_coordinate_maps(monkeypatch, eig_idx, los
             return solve(design, target, k, loss, penalty, t.ravel(), 0, tol, smoothing)
 
         values, vectors = np.linalg.eigh(_symmetric_matrices(design @ C, 3))
-        _, derivative = loss_and_gradient(values[:, k], target, loss)
+        _, interval, curvature = loss_model(values[:, k], target, loss)
+        derivative, _ = linearize(values[:, k] - target, interval, curvature, np.finfo(float).eps)
         spec = values, vectors, (np.array([], dtype=int), None)
         J, _ = _quadratic(
             k, spec, derivative, np.ones(len(X)), _features(design, C.shape[1]), smoothing
@@ -121,7 +123,7 @@ def test_regularized_scalar_fit_has_correct_scaling_and_exact_zero_feature(loss)
     model = fitter.fit(X, y)
     np.testing.assert_allclose(model(X), expected, atol=2e-6)
     np.testing.assert_array_equal(model.coefficients[2], 0)
-    assert fitter.loss_ == pytest.approx(loss_and_gradient(model(X), y, loss)[0])
+    assert fitter.loss_ == pytest.approx(loss_model(model(X), y, loss)[0])
 
 
 def test_zero_iteration_budget_returns_the_best_initial_candidate_or_affine_guard():
