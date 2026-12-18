@@ -97,6 +97,11 @@ them. The affine baseline has a separate budget of 100 trials and uses
 
 ## Spectral Gauss–Newton step
 
+The solver builds a quadratic model of the loss, keeps the penalty exact
+and accepts a trial only when the true objective decreases. A trial that
+delivers its predicted decrease reduces damping for the next step.
+The same loop handles every loss and penalty.
+
 For one example, let $z$ be the selected eigenvalue and $\boldsymbol v$
 its unit eigenvector. The local loss model uses a slope $a$, a curvature
 weight $w$ and a supporting-line error $e$. Write $r=z-y$,
@@ -109,9 +114,10 @@ $m=\max(\lvert r\rvert,\delta)$ and $\sigma(z)=1/(1+\exp(-z))$.
 | Binary log loss | $\sigma(z)-y$ | $\sigma(z)\sigma(-z)$ | $0$ |
 
 For all three losses, $\ell(z+t,y)\geq\ell(z,y)+at-e$. For absolute
-error, $e\leq\delta/4$. The radius $\delta$ starts at $0.25$ and tracks
-twice the last accepted objective decrease. The solver shrinks it further
-if the mean error could hide a useful step. Trial scores always use the exact loss.
+error, $e\leq\delta/4$. The initial radius $\delta$ equals the
+starting objective. Each new quadratic uses the previous bound on possible
+decrease as its radius. Machine epsilon is the lower limit in both cases.
+Trial scores always use the exact loss.
 
 A change in the coefficients perturbs the example's matrix by $\boldsymbol E$.
 For a simple eigenvalue its first-order change is
@@ -138,37 +144,66 @@ of machine epsilon. This is a local approximation to the full spectrum.
 
 Write $\boldsymbol g$ and $\boldsymbol B$ for the linear coefficient and
 positive semidefinite curvature of this model in packed coordinates.
-If the last accepted step $\boldsymbol s$ still points downhill according
-to the current slope and the penalty dual estimate, use
+The last accepted step $\boldsymbol s$ may still point downhill under the
+current slope and penalty dual estimate. In that case, relax the curvature
+along $\boldsymbol s$ using
 
 $$
 \widehat{\boldsymbol B}=\boldsymbol B-
 \frac{2}{3}\frac{(\boldsymbol B\boldsymbol s)(\boldsymbol B\boldsymbol s)^\top}
-{\max(\epsilon_{\rm mach},\boldsymbol s^\top\boldsymbol B\boldsymbol s)}.
+{\boldsymbol s^\top\boldsymbol B\boldsymbol s}.
 $$
 
-Otherwise use $\widehat{\boldsymbol B}=\boldsymbol B$. The correction
-allows a longer step along a productive direction while retaining at least
-one third of the curvature in every direction.
+This allows a longer step in a productive direction while retaining at least
+one third of the curvature in every direction. Skip the correction if the
+step no longer points downhill or its curvature is lost in roundoff. More
+precisely, the denominator must exceed
+$\epsilon_{\rm mach}\max(1,\operatorname{tr}\boldsymbol B)\|\boldsymbol s\|_2^2$.
+The same roundoff scale $\epsilon_{\rm mach}\max(1,\operatorname{tr}\boldsymbol B)$
+sets the lower limit on damping.
 
 ### Penalty and trial acceptance
 
 Let $\boldsymbol D$ extract ungrouped feature matrices and all within-group
 differences. Each ungrouped matrix has a dual nuclear-norm budget of $\alpha$.
-All differences in a group share one such budget. The bias is free.
+All differences in a group share one such budget. A single feature is a
+two-level group whose other level is fixed to zero. The bias is free.
 For $\alpha=0$ the operator has zero rows.
 
-The solver adds $\mu\boldsymbol I+\rho\boldsymbol D^\top\boldsymbol D$ to
-the relaxed curvature, with $\rho=(\mu+\alpha)/\max(1,\|\boldsymbol D\|_2)$.
-It reuses a Cholesky factorization for up to 12 projected dual updates and
-carries the dual estimate between steps. A feasible dual point bounds the
-best possible decrease in this damped model from above. If the proposed
-step achieves less than half that bound, the solver increases damping and
-tries again.
+The solver adds $\mu\boldsymbol I+\rho\boldsymbol D^\top\boldsymbol D$
+to the relaxed curvature, with $\rho=(\mu+\alpha)/\max(1,\|\boldsymbol D\|_2)$.
+The extra term makes $\rho$ a safe step size for projected dual ascent.
+Damping $\mu$ starts at one fifth of the mean loss curvature divided by
+the number of packed entries per matrix. The same factor of three controls
+the directional relaxation and changes to damping.
 
-A trial is accepted only if the exact penalized objective decreases by at
-least 5% of the predicted decrease. The solver multiplies damping by four
-when the ratio falls below 0.25 and by 0.3 when it exceeds 0.75.
+Call the damped curvature $\boldsymbol H$ and let $\boldsymbol c$ denote
+the current packed coefficients. A candidate step $\boldsymbol s$ has
+predicted decrease
+
+$$
+G=\alpha\left[R(\boldsymbol c)-R(\boldsymbol c+\boldsymbol s)\right]
+-\boldsymbol g^\top\boldsymbol s
+-\tfrac12\boldsymbol s^\top\boldsymbol H\boldsymbol s.
+$$
+
+A feasible dual point gives an upper bound $U$ on the best possible
+decrease in this model. The gap $U-G$ bounds how much more a better
+step could achieve. The solver reuses a Cholesky factorization for up
+to 12 projections, stopping early if the gap is at most $G$ or $U$
+meets the tolerance. It carries the last dual point into the next attempt.
+
+1. If the mean slope error exceeds both the tolerance and the next radius,
+   rebuild the model at the same point. The new radius is less than a
+   quarter of the previous one because the error is at most $\delta/4$.
+2. Stop when $U$ meets the tolerance. Success also requires the mean slope
+   error to meet it. A numerical limit can prevent further refinement.
+3. Score the trial only if the gap is at most $G$. Accept any strict decrease
+   of the exact penalized objective. Only exact trial scores consume the budget.
+4. Keep one third of the damping when the exact decrease reaches the
+   prediction $G$, and triple it otherwise. An accepted trial can therefore
+   increase damping. Reuse the quadratic when retrying with more damping
+   at the same point.
 
 ## Fit diagnostics
 

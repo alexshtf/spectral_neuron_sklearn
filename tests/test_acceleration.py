@@ -158,3 +158,93 @@ def test_no_quadratic_cache_for_a_score_only_run(monkeypatch):
     x = np.zeros(np.prod(pen.shape))
     fit = solver.minimize(np.ones((7, 6)), np.ones(7), 1, "squared_error", pen, x, 0, 1e-6)
     assert fit.fun == 1.0 and fit.nit == 0
+
+
+@pytest.mark.parametrize("bias", [0.001, 1.0])
+def test_retries_reuse_model_and_only_exact_scores_count(monkeypatch, bias):
+    # An inaccurate solve and an uphill trial precede a small or large improvement.
+    attempts = iter([
+        (1.0, 0.4, 1.0),
+        (-1.0, 0.5, 1.0),
+        (bias, 0.5, 1.0),
+        (bias, 0.0, 0.0),
+    ])
+    models, damping = [], []
+
+    def propose(x, g, B, mu, pen, dual, goal):
+        models.append(B)
+        damping.append(mu)
+        intercept, gain, bound = next(attempts)
+        return np.array([intercept, 0.0]), gain, bound, dual
+
+    monkeypatch.setattr(solver, "_step", propose)
+    X = np.array([[1.0, 0.0]])
+    pen = SpectralPenalty(1, 1)
+    fit = solver.minimize(X, np.ones(1), 0, "squared_error", pen, np.zeros(2), 3, 1e-6)
+
+    assert models[0] is models[1] is models[2]
+    assert models[3] is not models[2]
+    assert damping[0] < damping[1] < damping[2]
+    if bias == 1.0:
+        assert damping[3] < damping[2]
+    else:
+        assert damping[3] > damping[2]
+    assert fit.success and fit.nit == 2
+    assert [i for i, _, _ in fit.history] == [0, 2]
+    assert fit.fun == pytest.approx((1.0 - bias) ** 2)
+
+
+def test_absolute_slope_error_prevents_stopping_at_a_false_median():
+    # At the origin the smoothed slopes (-1, 1/2, 1/2) cancel, but the
+    # exact objective decreases toward the median. Rebuild before stopping.
+    X = np.column_stack((np.ones(3), np.zeros(3)))
+    y = np.array([2.0, -0.5, -0.5])
+    fit = solver.minimize(X, y, 0, "absolute_error", SpectralPenalty(1, 1), np.zeros(2), 100, 1e-10)
+    assert fit.success
+    np.testing.assert_allclose(fit.x, [np.median(y), 0.0], atol=1e-9, rtol=0)
+
+
+def test_slope_error_at_machine_precision_cannot_claim_exact_convergence():
+    # The same cancellation at the radius floor leaves a nonzero slope error.
+    X = np.column_stack((np.ones(3), np.zeros(3)))
+    y = np.finfo(float).eps * np.array([2.0, -0.5, -0.5])
+    fit = solver.minimize(X, y, 0, "absolute_error", SpectralPenalty(1, 1), np.zeros(2), 1, 0.0)
+    assert fit.model_decrease_bound == 0
+    assert not fit.success and fit.nit == 0
+
+
+@pytest.mark.filterwarnings("ignore::sklearn.exceptions.ConvergenceWarning")
+def test_near_null_step_preserves_positive_definiteness():
+    # This underdetermined fit interpolates to roundoff. A step nearly in the
+    # kernel of the weighted design must preserve positive definiteness.
+    X = np.array([
+        [0, 0, -2, -2, 0, 0, 0, 0, -1],
+        [1, 1, 0, -1, -1, 1, 0, 1, 0],
+        [0, 1, 0, -2, 1, 2, -1, -1, -2],
+        [0, -1, -1, 0, -1, 0, 1, 0, 2],
+    ])
+    y = np.array([0, 1 + np.sin(1), 1, -1])
+    fit = SpectralGaussNewtonFitter(
+        loss="absolute_error", alpha=1e-7, tol=0.0, n_init=1, max_iter=21, random_state=4
+    )
+    model = fit.fit(X, y)
+    np.testing.assert_allclose(model(X), y, atol=1e-6, rtol=0)
+
+
+def test_absolute_fit_can_leave_an_exactly_zero_residual():
+    # A radius fixed at tolerance gives the one exact residual so much weight
+    # that the model can report convergence at zero. The unique median is one.
+    y = np.array([0.0] + [-5 / 3] * 3 + [1.0] * 5)
+    X = np.column_stack((np.ones_like(y), np.zeros_like(y)))
+    fit = solver.minimize(X, y, 0, "absolute_error", SpectralPenalty(1, 1), np.zeros(2), 100, 1e-12)
+    assert fit.success
+    np.testing.assert_allclose(fit.x, [1.0, 0.0], atol=1e-8, rtol=0)
+
+
+def test_projection_preserves_a_small_budget_on_a_large_matrix():
+    # The input is a large multiple of a rank-one projector. Its projection
+    # onto the unit nuclear-norm ball is the projector itself.
+    pen = SpectralPenalty(1, 2, alpha=1.0)
+    projector = np.array([[9.0, 12.0 * np.sqrt(2.0), 16.0]]) / 25
+    projected, _ = pen.project(1e10 * projector)
+    np.testing.assert_allclose(projected, projector, atol=1e-13, rtol=0)

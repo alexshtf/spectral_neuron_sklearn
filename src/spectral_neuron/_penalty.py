@@ -1,7 +1,7 @@
 """Spectral-norm and anchored categorical-diameter penalties."""
 
 from functools import cache
-from itertools import groupby
+from itertools import combinations, groupby, pairwise
 from numbers import Integral
 
 import numpy as np
@@ -51,51 +51,48 @@ class SpectralPenalty:
                 )
             seen.update(group)
 
-        anchors = {group[0] for group in groups}
-        self.free = np.array([
-            index for index in range(n_features + 1) if index not in anchors
-        ])
-        positions = {index: position for position, index in enumerate(self.free)}
-        self.groups = [
-            np.array([positions[index] for index in group[1:]]) for group in groups
-        ]
-        self.ungrouped = np.array([
-            positions[index] for index in range(1, n_features + 1) if index not in seen
-        ], dtype=int)
-        self.shape = (len(self.free), dim * (dim + 1) // 2)
+        # One free column per coefficient except the anchor of each group.
+        anchors = {g[0] for g in groups}
+        self.free = np.array([i for i in range(n_features + 1) if i not in anchors])
+        slot = {i: j for j, i in enumerate(self.free)}
+        self.groups = [np.array([slot[i] for i in g[1:]]) for g in groups]
+        self.ungrouped = np.array([slot[i] for i in self.free[1:] if i not in seen], dtype=int)
+        self.shape = (len(slot), dim * (dim + 1) // 2)
         self.dim, self.alpha = dim, alpha
 
-        differences, inverses, self.blocks = [], [], []
-        offset = 0
-        for indices in [*self.groups, *self.ungrouped[:, None]]:
-            k = len(indices) + 1
-            i, j = np.triu_indices(k, 1)
-            local = (np.eye(k)[i] - np.eye(k)[j])[:, 1:]
-            # (L.T L)^-1 = (I + 11.T) / k for an anchored complete graph.
-            inverse = (np.eye(k - 1) + np.ones((k - 1, k - 1))) @ local.T / k
-            block = np.zeros((len(i), len(self.free)))
-            block[:, indices] = local
-            recovery = np.zeros_like(block.T)
-            recovery[indices] = inverse
-            differences.append(block)
-            inverses.append(recovery)
-            self.blocks.append(slice(offset, offset + len(i)))
-            offset += len(i)
+        # Index zero denotes the anchor. An individual feature forms
+        # a two-level group with this anchor.
+        parts = [*self.groups, *self.ungrouped[:, None]]
+        pairs = [list(combinations([0, *cols], 2)) for cols in parts]
+        widths = list(map(len, pairs))
+        edges = np.cumsum([0, *widths])
+        self._block_starts = edges[:-1]
+        self.blocks = [slice(a, b) for a, b in pairwise(edges)]
+
+        # A zero row omits the anchor and leaves the bias unpenalized.
+        levels = np.eye(len(slot))
+        levels[0] = 0
+        left, right = np.concatenate(pairs).T
+        self.D = levels[left] - levels[right]
+
+        # Dᵀ inverts single pairs. Each group also needs its inverse
+        # graph Laplacian (I + 11ᵀ) / (number of levels).
+        self._inverse = self.D.T.copy()
+        for cols in self.groups:
+            rows = self._inverse[cols]
+            self._inverse[cols] = (rows + rows.sum(axis=0)) / (len(cols) + 1)
+
+        # Group equal widths so one sort handles several independent budgets.
         self._block_runs = []
-        for width, blocks in groupby(self.blocks, key=lambda block: block.stop - block.start):
-            blocks = tuple(blocks)
-            self._block_runs.append((blocks[0].start, blocks[-1].stop, width))
-        self._block_starts = np.array([block.start for block in self.blocks], dtype=np.intp)
-        self.D = np.vstack(differences)
-        # Precompute the rank divisors used in each block's threshold.
-        self._projection_ranks = np.arange(
-            1, max(width for _, _, width in self._block_runs) * dim + 1, dtype=float,
-        )
-        self._inverse = np.hstack(inverses)
+        start = 0
+        for width, run in groupby(widths):
+            stop = start + sum(run)
+            self._block_runs.append((slice(start, stop), width))
+            start = stop
+        self._projection_ranks = np.arange(1, dim * max(widths) + 1, dtype=float)
         self._operator = self.D if alpha else self.D[:0]
-        self.norm_squared = max([
-            1, *(len(group) + 1 for group in self.groups if len(group) > 1)
-        ]) if alpha else 0
+        self.gram = self._operator.T @ self._operator
+        self.norm_squared = max([1, *(len(g) for g in groups if len(g) > 2)]) if alpha else 0
 
     def unweighted_value(self, coefficients):
         """Evaluate the mixed penalty before multiplying by alpha."""
@@ -126,17 +123,19 @@ class SpectralPenalty:
             return np.zeros_like(dual), dual.copy()
         eigenvalues, vectors = np.linalg.eigh(_symmetric_matrices(dual, self.dim))
         caps = np.empty_like(eigenvalues[:, 0])
-        for start, stop, width in self._block_runs:
+        for run, width in self._block_runs:
             # Each row pools the eigenvalues of one block's matrices.
-            ordered = np.abs(eigenvalues[start:stop]).reshape(-1, width * self.dim)
+            ordered = np.abs(eigenvalues[run]).reshape(-1, width * self.dim)
             ordered.sort(axis=-1)
             thresholds = (
                 ordered[:, ::-1].cumsum(axis=-1) - self.alpha
             ) / self._projection_ranks[:ordered.shape[1]]
-            caps[start:stop].reshape(-1, width)[:] = thresholds.max(axis=-1, keepdims=True)
+            caps[run].reshape(-1, width)[:] = thresholds.max(axis=-1, keepdims=True)
         np.maximum(caps, 0.0, out=caps)
         clipped = np.clip(eigenvalues, -caps[:, None], caps[:, None])
-        soft = np.sign(eigenvalues) * np.maximum(np.abs(eigenvalues) - caps[:, None], 0.0)
+        # Subtract in eigenvalue space to avoid cancellation between
+        # large reconstructed matrices when the dual budget is small.
+        soft = eigenvalues - clipped
         i, j, factors = _packing(self.dim)
 
         def pack(values):
