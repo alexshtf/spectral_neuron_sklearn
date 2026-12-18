@@ -53,7 +53,10 @@ def test_packed_curvature_matches_explicit_jacobians(d, k, ties):
     slopes[::5] = 0.0
     weights = rng.exponential(size=n)
     args = X, k, values, vectors, slopes, weights
-    g, B = solver._quadratic(*args, solver._products(X))
+    spec = values, vectors, (np.array([], dtype=int), None)
+    features = solver._features(X, d * (d + 1) // 2)
+    J, B = solver._quadratic(k, spec, slopes, weights, features, 0.0)
+    g = (X.T @ (slopes[:, None] * J)).ravel()
     ref_g, ref_B = explicit(*args)
     np.testing.assert_allclose(g, ref_g, rtol=1e-11, atol=1e-14)
     np.testing.assert_allclose(B, ref_B, rtol=1e-11, atol=1e-14 * np.linalg.norm(ref_B))
@@ -72,11 +75,11 @@ def test_directional_correction_in_solver(monkeypatch, alpha):
 
     def capture(*args):
         nonlocal original
-        g, B = make_model(*args)
+        J, B = make_model(*args)
         original = B.copy()
-        return g, B
+        return J, B
 
-    def inspect(x, g, B, mu, pen, u, goal):
+    def inspect(x, g, B, mu, pen, u, goal, penalty):
         nonlocal prior_point, original
         if original is not None:
             h = x - prior_point if prior_point is not None else np.zeros_like(x)
@@ -90,7 +93,7 @@ def test_directional_correction_in_solver(monkeypatch, alpha):
             else:
                 np.testing.assert_allclose(B, original, atol=1e-11)
             prior_point, original = x.copy(), None
-        return step(x, g, B, mu, pen, u, goal)
+        return step(x, g, B, mu, pen, u, goal, penalty)
 
     monkeypatch.setattr(solver, "_quadratic", capture)
     monkeypatch.setattr(solver, "_step", inspect)
@@ -102,7 +105,9 @@ def test_directional_correction_in_solver(monkeypatch, alpha):
 @pytest.mark.parametrize("delta", [solver._EPS, 1e-4, 0.25])
 def test_absolute_supporting_line_error(delta):
     r = delta * np.array([-3.0, -1.0, -0.5, 0.0, 0.5, 1.0, 3.0])
-    a, w, error = solver._loss_model(r, np.zeros_like(r), "absolute_error", None, delta)
+    a, w, interval = solver._loss_model(r, np.zeros_like(r), "absolute_error", None, delta)
+    assert interval == (-1 / len(r), 1 / len(r))
+    error = (np.sign(r) / len(r) - a) @ r
     slope = a * len(r)
     assert np.max(abs(slope)) <= 1.0
     assert np.all((w > 0) & (w <= 1 / delta))
@@ -171,11 +176,12 @@ def test_retries_reuse_model_and_only_exact_scores_count(monkeypatch, bias):
     ])
     models, damping = [], []
 
-    def propose(x, g, B, mu, pen, dual, goal):
+    def propose(x, g, B, mu, pen, dual, goal, penalty):
         models.append(B)
         damping.append(mu)
         intercept, gain, bound = next(attempts)
-        return np.array([intercept, 0.0]), gain, bound, dual
+        trial = np.array([intercept, 0.0])
+        return trial, trial - x, gain, bound, dual
 
     monkeypatch.setattr(solver, "_step", propose)
     X = np.array([[1.0, 0.0]])
@@ -188,7 +194,8 @@ def test_retries_reuse_model_and_only_exact_scores_count(monkeypatch, bias):
     if bias == 1.0:
         assert damping[3] < damping[2]
     else:
-        assert damping[3] > damping[2]
+        # The preceding rejection has already reached the analytic cap.
+        assert damping[3] == damping[2] == 2.0
     assert fit.success and fit.nit == 2
     assert [i for i, _, _ in fit.history] == [0, 2]
     assert fit.fun == pytest.approx((1.0 - bias) ** 2)
@@ -196,7 +203,7 @@ def test_retries_reuse_model_and_only_exact_scores_count(monkeypatch, bias):
 
 def test_absolute_slope_error_prevents_stopping_at_a_false_median():
     # At the origin the smoothed slopes (-1, 1/2, 1/2) cancel, but the
-    # exact objective decreases toward the median. Rebuild before stopping.
+    # exact objective decreases toward the median. Include the slope error.
     X = np.column_stack((np.ones(3), np.zeros(3)))
     y = np.array([2.0, -0.5, -0.5])
     fit = solver.minimize(X, y, 0, "absolute_error", SpectralPenalty(1, 1), np.zeros(2), 100, 1e-10)
@@ -209,8 +216,9 @@ def test_slope_error_at_machine_precision_cannot_claim_exact_convergence():
     X = np.column_stack((np.ones(3), np.zeros(3)))
     y = np.finfo(float).eps * np.array([2.0, -0.5, -0.5])
     fit = solver.minimize(X, y, 0, "absolute_error", SpectralPenalty(1, 1), np.zeros(2), 1, 0.0)
-    assert fit.model_decrease_bound == 0
-    assert not fit.success and fit.nit == 0
+    # The bound now includes the support error even at machine precision.
+    np.testing.assert_allclose(fit.model_decrease_bound, np.finfo(float).eps / 6, atol=0)
+    assert not fit.success and fit.nit == 1
 
 
 @pytest.mark.filterwarnings("ignore::sklearn.exceptions.ConvergenceWarning")
