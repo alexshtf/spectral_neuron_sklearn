@@ -10,7 +10,6 @@
 import matplotlib.pyplot as plt
 import numpy as np
 from matplotlib.ticker import PercentFormatter, StrMethodFormatter
-from sklearn.compose import TransformedTargetRegressor
 from sklearn.datasets import fetch_california_housing
 from sklearn.ensemble import HistGradientBoostingRegressor
 from sklearn.linear_model import LinearRegression
@@ -30,12 +29,7 @@ X_train, X_test, y_train, y_test = train_test_split(
 
 # %% Fit both models
 models = {
-    "Spectral neuron": make_pipeline(
-        StandardScaler(),
-        TransformedTargetRegressor(
-            regressor=SpectralNeuron(dim=11, random_state=7), transformer=StandardScaler()
-        ),
-    ),
+    "Spectral neuron": SpectralNeuron(dim=11, random_state=7),
     "GBDT": HistGradientBoostingRegressor(),
     "Linear regression": make_pipeline(StandardScaler(), LinearRegression()),
 }
