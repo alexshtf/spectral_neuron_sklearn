@@ -9,9 +9,10 @@
 # %% Imports
 import matplotlib.pyplot as plt
 import numpy as np
-from matplotlib.ticker import StrMethodFormatter
+from matplotlib.ticker import PercentFormatter, StrMethodFormatter
 from sklearn.compose import TransformedTargetRegressor
 from sklearn.datasets import fetch_california_housing
+from sklearn.ensemble import HistGradientBoostingRegressor
 from sklearn.linear_model import LinearRegression
 from sklearn.metrics import r2_score, root_mean_squared_error
 from sklearn.model_selection import train_test_split
@@ -35,6 +36,7 @@ models = {
             regressor=SpectralNeuron(dim=11, random_state=7), transformer=StandardScaler()
         ),
     ),
+    "GBDT": HistGradientBoostingRegressor(),
     "Linear regression": make_pipeline(StandardScaler(), LinearRegression()),
 }
 for model in models.values():
@@ -57,7 +59,7 @@ ax.hist(
     residuals,
     bins="fd",
     histtype="step",
-    color=["tab:blue", "tab:orange"],
+    color=["tab:blue", "tab:orange", "tab:green"],
     linestyle=["-", "--"],
     linewidth=1.8,
     label=list(predictions),
