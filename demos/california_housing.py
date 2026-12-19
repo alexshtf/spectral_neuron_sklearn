@@ -73,3 +73,22 @@ ax.set(
 ax.xaxis.set_major_formatter(StrMethodFormatter("{x:,.0f}"))
 ax.legend()
 plt.show()
+
+# %% Compare regression error characteristic (REC) curves
+# At each dollar tolerance, the curve shows the share of predictions within it.
+fig, ax = plt.subplots(figsize=(8, 4), layout="constrained")
+for name, errors, style in zip(predictions, residuals.T, ["-", "--", "-."], strict=True):
+    ax.ecdf(np.abs(errors), label=name, linestyle=style, linewidth=1.8)
+ax.set_xscale("symlog", linthresh=100_000)
+ax.set(
+    xlim=(0, None),
+    ylim=(0, 1),
+    xlabel="Absolute error tolerance ($, linear to 100,000 then logarithmic)",
+    ylabel="Test predictions within tolerance",
+    title="California housing: regression error characteristic (REC) curves",
+)
+ax.set_xticks([0, 25_000, 50_000, 75_000, 100_000, 200_000, 500_000])
+ax.xaxis.set_major_formatter(StrMethodFormatter("{x:,.0f}"))
+ax.yaxis.set_major_formatter(PercentFormatter(xmax=1))
+ax.legend()
+plt.show()
